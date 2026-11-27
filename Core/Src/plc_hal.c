@@ -47,7 +47,8 @@ typedef enum {
     DIO_MODE_PWM          = 3,
     DIO_MODE_PWM_ALT      = 4,
     DIO_MODE_SOFTPWM      = 5,
-    DIO_MODE_PERIPH       = 6
+    DIO_MODE_PERIPH       = 6,
+    DIO_MODE_EXTI         = 7
 } PlcDioMode_t;
 
 typedef struct {
@@ -238,6 +239,159 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
     }
 
     g_plc_hal_dioMode[dioNum] = targetMode;
+}
+
+typedef struct {
+    volatile uint8_t  active;
+    volatile uint8_t  dioNum;
+    volatile uint8_t  capMode;
+    volatile uint8_t  edgeMode;
+    volatile uint16_t minPulseUs;
+    volatile uint32_t edgeCount;
+    volatile uint32_t lastEdgeUs;
+    volatile uint32_t riseUs;
+    volatile uint32_t lastValUs;
+    volatile uint32_t isrHitsThisScan;
+    volatile uint8_t  lastGpioState;
+    volatile uint8_t  stormOverflow;
+} PlcExtiLine_t;
+
+#define PLC_EXTI_STORM_LIMIT_PER_SCAN 500U
+static PlcExtiLine_t g_plc_hal_exti[16];
+
+static uint8_t exti_line_from_pin(uint16_t pin)
+{
+    for (uint8_t i = 0U; i < 16U; i++) {
+        if (pin == (uint16_t)(1U << i)) {
+            return i;
+        }
+    }
+    return 0xFFU;
+}
+
+static IRQn_Type exti_irqn_for_line(uint8_t line)
+{
+    switch (line) {
+        case 0U: return EXTI0_IRQn;
+        case 1U: return EXTI1_IRQn;
+        case 2U: return EXTI2_IRQn;
+        case 3U: return EXTI3_IRQn;
+        case 4U: return EXTI4_IRQn;
+        default: return (line <= 9U) ? EXTI9_5_IRQn : EXTI15_10_IRQn;
+    }
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    uint8_t line = exti_line_from_pin(GPIO_Pin);
+    if (line >= 16U) {
+        return;
+    }
+    PlcExtiLine_t *p = &g_plc_hal_exti[line];
+    if (p->active == 0U || p->dioNum >= PLC_DIO_MAX_INDEX || kDioMap[p->dioNum].p_port == NULL) {
+        return;
+    }
+
+    /* Storm protection: mask EXTI line immediately if a noisy pin floods the CPU */
+    p->isrHitsThisScan++;
+    if (p->isrHitsThisScan >= PLC_EXTI_STORM_LIMIT_PER_SCAN) {
+        EXTI->IMR &= ~(uint32_t)GPIO_Pin;
+        p->stormOverflow = 1U;
+        return;
+    }
+
+    uint32_t nowUs = HW_DWT_Micros();
+    uint32_t dtUs  = nowUs - p->lastEdgeUs;
+    if (p->minPulseUs > 0U && p->lastEdgeUs != 0U && dtUs < (uint32_t)p->minPulseUs) {
+        return;
+    }
+
+    uint8_t gpioState = (HAL_GPIO_ReadPin(kDioMap[p->dioNum].p_port, GPIO_Pin) == GPIO_PIN_SET) ? 1U : 0U;
+    p->lastGpioState = gpioState;
+
+    if (p->capMode == 0U) {
+        /* PULSE_WIDTH_US: measure high pulse (RISING -> FALLING) */
+        if (gpioState != 0U) {
+            p->riseUs = nowUs;
+        } else if (p->riseUs != 0U) {
+            p->lastValUs = nowUs - p->riseUs;
+            p->edgeCount++;
+        }
+    } else if (p->capMode == 3U) {
+        /* PERIOD_US: measure edge-to-edge period */
+        if (p->lastEdgeUs != 0U) {
+            p->lastValUs = dtUs;
+        }
+        p->edgeCount++;
+    } else {
+        /* EDGE_COUNT (1) or GPIO_STATE (2) */
+        p->edgeCount++;
+    }
+    p->lastEdgeUs = nowUs;
+}
+
+static bool hal_int_capture_poll(uint16_t dioNum, uint8_t capMode, uint8_t edgeMode, uint16_t minPulseUs,
+                                 uint32_t *p_edgeCount, uint32_t *p_lastValUs, uint8_t *p_gpioState, uint8_t *p_overflow)
+{
+    if (dioNum >= PLC_DIO_MAX_INDEX || kDioMap[dioNum].p_port == NULL) {
+        return false;
+    }
+    uint8_t line = exti_line_from_pin(kDioMap[dioNum].pin);
+    if (line >= 16U) {
+        return false;
+    }
+    PlcExtiLine_t *p = &g_plc_hal_exti[line];
+    uint32_t targetItMode = (capMode == 0U || edgeMode == 2U)
+            ? GPIO_MODE_IT_RISING_FALLING
+            : ((edgeMode == 1U) ? GPIO_MODE_IT_FALLING : GPIO_MODE_IT_RISING);
+
+    if (g_plc_hal_dioMode[dioNum] != DIO_MODE_EXTI || p->active == 0U ||
+        p->dioNum != (uint8_t)dioNum || p->capMode != capMode || p->edgeMode != edgeMode) {
+        GPIO_InitTypeDef gpioInit = {0};
+        gpioInit.Pin  = kDioMap[dioNum].pin;
+        gpioInit.Mode = targetItMode;
+        gpioInit.Pull = GPIO_NOPULL;
+        HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
+        g_plc_hal_dioMode[dioNum] = DIO_MODE_EXTI;
+
+        __disable_irq();
+        memset(p, 0, sizeof(*p));
+        p->active        = 1U;
+        p->dioNum        = (uint8_t)dioNum;
+        p->capMode       = capMode;
+        p->edgeMode      = edgeMode;
+        p->minPulseUs    = minPulseUs;
+        p->lastGpioState = (HAL_GPIO_ReadPin(kDioMap[dioNum].p_port, kDioMap[dioNum].pin) == GPIO_PIN_SET) ? 1U : 0U;
+        __enable_irq();
+
+        IRQn_Type irqn = exti_irqn_for_line(line);
+        HAL_NVIC_SetPriority(irqn, 3U, 0U);
+        HAL_NVIC_EnableIRQ(irqn);
+    } else {
+        p->minPulseUs = minPulseUs;
+    }
+
+    __disable_irq();
+    uint32_t edges = p->edgeCount;
+    uint32_t valUs = p->lastValUs;
+    uint8_t  gSt   = p->lastGpioState;
+    uint8_t  ovf   = p->stormOverflow;
+    p->edgeCount       = 0U;
+    p->isrHitsThisScan = 0U;
+    p->stormOverflow   = 0U;
+    __enable_irq();
+
+    if (ovf != 0U) {
+        /* Re-arm EXTI line after storm window cleared for next scan */
+        EXTI->PR   = (uint32_t)kDioMap[dioNum].pin;
+        EXTI->IMR |= (uint32_t)kDioMap[dioNum].pin;
+    }
+
+    if (p_edgeCount != NULL) { *p_edgeCount = edges; }
+    if (p_lastValUs != NULL) { *p_lastValUs = valUs; }
+    if (p_gpioState != NULL) { *p_gpioState = gSt; }
+    if (p_overflow != NULL)  { *p_overflow  = ovf; }
+    return true;
 }
 
 static uint8_t hal_di_read(uint16_t channel)
@@ -2078,9 +2232,10 @@ bool PLC_HAL_Init(void)
         .time_micros     = hal_time_micros,
         .rtc_unix_sec    = hal_rtc_unix_sec,
         .rng_next        = hal_rng_next,
-        .retentive_write = hal_retentive_write,
-        .retentive_read  = hal_retentive_read,
-        .comm_exec       = hal_comm_exec
+        .retentive_write  = hal_retentive_write,
+        .retentive_read   = hal_retentive_read,
+        .comm_exec        = hal_comm_exec,
+        .int_capture_poll = hal_int_capture_poll
     };
 
     if (VM_Init(&g_plc_hal_vm, &vtable) != VM_OK) {

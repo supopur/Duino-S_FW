@@ -22,6 +22,8 @@ extern "C" {
 #define VM_MAX_LONG_SLOTS        256U
 #define VM_MAX_FLOAT_SLOTS       1024U
 #define VM_MAX_STATE_SLOTS       512U
+#define VM_MAX_PID_INSTANCES     16U
+#define VM_MAX_INT_CHANNELS      16U
 #define VM_MAX_MOVAVG_INSTANCES  8U
 #define VM_MOVAVG_MAX_WIN        64U
 #define VM_MAX_ARRAYS            8U
@@ -99,6 +101,7 @@ typedef enum {
     VM_OP_LOWPASS     = 0x31,
     VM_OP_MOVING_AVG  = 0x32,
     VM_OP_DEBOUNCE    = 0x33,
+    VM_OP_PID_EX      = 0x34,
     VM_OP_RET_READ    = 0x36,
     VM_OP_RET_WRITE   = 0x37,
     VM_OP_ARRAY_READ  = 0x38,
@@ -170,7 +173,20 @@ typedef struct {
     void     (*retentive_write)(uint16_t paramId, uint64_t rawBits);
     uint64_t (*retentive_read)(uint16_t paramId);
     int32_t  (*comm_exec)(uint8_t busType, uint16_t descId, int64_t txVal, int64_t *p_rxVal, int32_t *p_err);
+    bool     (*int_capture_poll)(uint16_t dioNum, uint8_t capMode, uint8_t edgeMode, uint16_t minPulseUs,
+                                 uint32_t *p_edgeCount, uint32_t *p_lastValUs, uint8_t *p_gpioState, uint8_t *p_overflow);
 } VmHalVtable_t;
+
+typedef struct {
+    float    iTerm;
+    float    dTerm;
+    float    prevPV;
+    float    prevErr;
+    uint32_t lastUs;
+    uint8_t  initialized;
+    uint8_t  prevEn;
+    uint8_t  reserved[2];
+} VmPidState_t;
 
 typedef struct {
     float    accFloat;
@@ -224,6 +240,7 @@ typedef struct {
     uint8_t        movAvgHead[VM_MAX_MOVAVG_INSTANCES];
     uint8_t        movAvgCount[VM_MAX_MOVAVG_INSTANCES];
     float          arrayRam[VM_MAX_ARRAYS][VM_ARRAY_LEN];
+    VmPidState_t   pidRam[VM_MAX_PID_INSTANCES];
     uint32_t       rngState;
 } VmInstance_t;
 
