@@ -547,6 +547,9 @@ static void handle_unit_config_get(ProtInstance_t *p_prot, uint16_t seqId)
     p_out[37] = p_prot->unitConfig.watchdogEnabled;
     p_out[48] = p_prot->unitConfig.rs485Mode;
     p_out[49] = p_prot->unitConfig.rs485BaudIndex;
+    p_out[50] = p_prot->unitConfig.ntpEnabled ? 1U : 0U;
+    memcpy(&p_out[51], p_prot->unitConfig.ntpServer, 32U);
+    p_out[83] = p_prot->unitConfig.commMode ? 0x02U : 0x00U;
     send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_GET, PROT_STATUS_OK, PROT_UNIT_CONFIG_BYTES);
 }
 
@@ -573,13 +576,23 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
     p_prot->unitConfig.bootMode          = p_req[35] ? 1U : 0U;
     p_prot->unitConfig.safeOutputsOnStop = p_req[36] ? 1U : 0U;
     p_prot->unitConfig.watchdogEnabled   = p_req[37] ? 1U : 0U;
-    if (reqLen >= PROT_UNIT_CONFIG_BYTES) {
+    if (reqLen >= 50U) {
         p_prot->unitConfig.rs485Mode      = (p_req[48] <= (uint8_t)PROT_RS485_MODE_MODBUS_SLAVE) ? p_req[48] : (uint8_t)PROT_RS485_MODE_MARAPROT;
         p_prot->unitConfig.rs485BaudIndex = (p_req[49] <= 7U) ? p_req[49] : 4U;
     }
+    bool clearPw = false;
+    if (reqLen >= PROT_UNIT_CONFIG_BYTES) {
+        p_prot->unitConfig.ntpEnabled = p_req[50] ? 1U : 0U;
+        memcpy(p_prot->unitConfig.ntpServer, &p_req[51], 32U);
+        p_prot->unitConfig.ntpServer[31] = '\0';
+        clearPw = ((p_req[83] & 0x01U) != 0U);
+    }
     p_prot->transport.stationId          = p_prot->unitConfig.stationId;
 
-    if (p_req[38] != '\0') {
+    if (clearPw) {
+        p_prot->password[0]  = '\0';
+        p_prot->authRequired = false;
+    } else if (p_req[38] != '\0') {
         char newPw[11];
         memcpy(newPw, &p_req[38], 10U);
         newPw[10] = '\0';

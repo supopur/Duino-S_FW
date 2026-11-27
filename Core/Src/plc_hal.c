@@ -18,6 +18,7 @@
 #include "rng.h"
 #include "rtc.h"
 #include "sht40.h"
+#include "sntp_client.h"
 #include "tim.h"
 #include "tmp75.h"
 #include "usart.h"
@@ -44,7 +45,9 @@ typedef enum {
     DIO_MODE_INPUT        = 1,
     DIO_MODE_OUTPUT       = 2,
     DIO_MODE_PWM          = 3,
-    DIO_MODE_PERIPH       = 4
+    DIO_MODE_PWM_ALT      = 4,
+    DIO_MODE_SOFTPWM      = 5,
+    DIO_MODE_PERIPH       = 6
 } PlcDioMode_t;
 
 typedef struct {
@@ -53,7 +56,15 @@ typedef struct {
     TIM_HandleTypeDef *p_htim;
     uint32_t           timChannel;
     uint8_t            gpioAf;
+    TIM_HandleTypeDef *p_altHtim;
+    uint32_t           altTimChannel;
+    uint8_t            altGpioAf;
 } PlcDioDesc_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+} PlcEepromRetHeader_t;
 
 typedef struct {
     uint32_t magic;
@@ -82,34 +93,34 @@ extern volatile uint16_t plc_adc_raw[PLC_ADC_COUNT];
 // Indexed directly by logical DIO channel number (DIO2 .. DIO27).
 // Entries 0, 1, and 8 are unmapped.
 static const PlcDioDesc_t kDioMap[PLC_DIO_MAX_INDEX] = {
-    [0]  = {NULL,           0U,       NULL,   0U,            0U},
-    [1]  = {NULL,           0U,       NULL,   0U,            0U},
-    [2]  = {DIO2_GPIO_Port,  DIO2_Pin,  NULL,   0U,            0U},
-    [3]  = {DIO3_GPIO_Port,  DIO3_Pin,  NULL,   0U,            0U},
-    [4]  = {DIO4_GPIO_Port,  DIO4_Pin,  &htim4, TIM_CHANNEL_1, GPIO_AF2_TIM4},
-    [5]  = {DIO5_GPIO_Port,  DIO5_Pin,  &htim4, TIM_CHANNEL_2, GPIO_AF2_TIM4},
-    [6]  = {DIO6_GPIO_Port,  DIO6_Pin,  &htim4, TIM_CHANNEL_3, GPIO_AF2_TIM4},
-    [7]  = {DIO7_GPIO_Port,  DIO7_Pin,  &htim4, TIM_CHANNEL_4, GPIO_AF2_TIM4},
-    [8]  = {NULL,           0U,       NULL,   0U,            0U},
-    [9]  = {DIO9_GPIO_Port,  DIO9_Pin,  &htim3, TIM_CHANNEL_1, GPIO_AF2_TIM3},
-    [10] = {DIO10_GPIO_Port, DIO10_Pin, &htim3, TIM_CHANNEL_2, GPIO_AF2_TIM3},
-    [11] = {DIO11_GPIO_Port, DIO11_Pin, &htim3, TIM_CHANNEL_3, GPIO_AF2_TIM3},
-    [12] = {DIO12_GPIO_Port, DIO12_Pin, &htim3, TIM_CHANNEL_4, GPIO_AF2_TIM3},
-    [13] = {DIO13_GPIO_Port, DIO13_Pin, NULL,   0U,            0U},
-    [14] = {DIO14_GPIO_Port, DIO14_Pin, NULL,   0U,            0U},
-    [15] = {DIO15_GPIO_Port, DIO15_Pin, NULL,   0U,            0U},
-    [16] = {DIO16_GPIO_Port, DIO16_Pin, NULL,   0U,            0U},
-    [17] = {DIO17_GPIO_Port, DIO17_Pin, NULL,   0U,            0U},
-    [18] = {DIO18_GPIO_Port, DIO18_Pin, NULL,   0U,            0U},
-    [19] = {DIO19_GPIO_Port, DIO19_Pin, NULL,   0U,            0U},
-    [20] = {DIO20_GPIO_Port, DIO20_Pin, NULL,   0U,            0U},
-    [21] = {DIO21_GPIO_Port, DIO21_Pin, NULL,   0U,            0U},
-    [22] = {DIO22_GPIO_Port, DIO22_Pin, NULL,   0U,            0U},
-    [23] = {DIO23_GPIO_Port, DIO23_Pin, NULL,   0U,            0U},
-    [24] = {DIO24_GPIO_Port, DIO24_Pin, NULL,   0U,            0U},
-    [25] = {DIO25_GPIO_Port, DIO25_Pin, NULL,   0U,            0U},
-    [26] = {DIO26_GPIO_Port, DIO26_Pin, NULL,   0U,            0U},
-    [27] = {DIO27_GPIO_Port, DIO27_Pin, NULL,   0U,            0U}
+    [0]  = {NULL,           0U,       NULL,   0U,            0U,             NULL,   0U,            0U},
+    [1]  = {NULL,           0U,       NULL,   0U,            0U,             NULL,   0U,            0U},
+    [2]  = {DIO2_GPIO_Port,  DIO2_Pin,  NULL,   0U,            0U,             NULL,   0U,            0U},
+    [3]  = {DIO3_GPIO_Port,  DIO3_Pin,  NULL,   0U,            0U,             NULL,   0U,            0U},
+    [4]  = {DIO4_GPIO_Port,  DIO4_Pin,  &htim4, TIM_CHANNEL_1, GPIO_AF2_TIM4,  NULL,   0U,            0U},
+    [5]  = {DIO5_GPIO_Port,  DIO5_Pin,  &htim4, TIM_CHANNEL_2, GPIO_AF2_TIM4,  NULL,   0U,            0U},
+    [6]  = {DIO6_GPIO_Port,  DIO6_Pin,  &htim4, TIM_CHANNEL_3, GPIO_AF2_TIM4,  NULL,   0U,            0U},
+    [7]  = {DIO7_GPIO_Port,  DIO7_Pin,  &htim4, TIM_CHANNEL_4, GPIO_AF2_TIM4,  NULL,   0U,            0U},
+    [8]  = {NULL,           0U,       NULL,   0U,            0U,             NULL,   0U,            0U},
+    [9]  = {DIO9_GPIO_Port,  DIO9_Pin,  &htim3, TIM_CHANNEL_1, GPIO_AF2_TIM3,  &htim8, TIM_CHANNEL_1, GPIO_AF3_TIM8},
+    [10] = {DIO10_GPIO_Port, DIO10_Pin, &htim3, TIM_CHANNEL_2, GPIO_AF2_TIM3,  &htim8, TIM_CHANNEL_2, GPIO_AF3_TIM8},
+    [11] = {DIO11_GPIO_Port, DIO11_Pin, &htim3, TIM_CHANNEL_3, GPIO_AF2_TIM3,  &htim8, TIM_CHANNEL_3, GPIO_AF3_TIM8},
+    [12] = {DIO12_GPIO_Port, DIO12_Pin, &htim3, TIM_CHANNEL_4, GPIO_AF2_TIM3,  &htim8, TIM_CHANNEL_4, GPIO_AF3_TIM8},
+    [13] = {DIO13_GPIO_Port, DIO13_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [14] = {DIO14_GPIO_Port, DIO14_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [15] = {DIO15_GPIO_Port, DIO15_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [16] = {DIO16_GPIO_Port, DIO16_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [17] = {DIO17_GPIO_Port, DIO17_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [18] = {DIO18_GPIO_Port, DIO18_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [19] = {DIO19_GPIO_Port, DIO19_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [20] = {DIO20_GPIO_Port, DIO20_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [21] = {DIO21_GPIO_Port, DIO21_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [22] = {DIO22_GPIO_Port, DIO22_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [23] = {DIO23_GPIO_Port, DIO23_Pin, &htim1, TIM_CHANNEL_4, GPIO_AF1_TIM1,  NULL,   0U,            0U},
+    [24] = {DIO24_GPIO_Port, DIO24_Pin, &htim1, TIM_CHANNEL_3, GPIO_AF1_TIM1,  NULL,   0U,            0U},
+    [25] = {DIO25_GPIO_Port, DIO25_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [26] = {DIO26_GPIO_Port, DIO26_Pin, NULL,   0U,            0U,             NULL,   0U,            0U},
+    [27] = {DIO27_GPIO_Port, DIO27_Pin, NULL,   0U,            0U,             NULL,   0U,            0U}
 };
 
 // Maps logical PWM index (0..7) to its DIO pin when referenced as PWM0..PWM7
@@ -154,6 +165,42 @@ static bool              g_plc_hal_unitConfigLoaded = false;
 static bool              g_plc_hal_netCfgPending = false;
 static uint32_t          g_plc_hal_netCfgApplyTickMs = 0U;
 
+static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec);
+
+typedef struct {
+    volatile uint8_t  active;
+    volatile uint32_t periodMs;
+    volatile uint32_t onMs;
+    volatile uint32_t counterMs;
+} PlcSoftPwmSlot_t;
+
+static PlcSoftPwmSlot_t g_plc_hal_softPwm[PLC_DIO_MAX_INDEX];
+static float            g_plc_hal_timFreqHz[4] = {0.0f, 0.0f, 0.0f, 0.0f}; /* 0:TIM1, 1:TIM3, 2:TIM4, 3:TIM8 */
+static uint16_t         g_plc_hal_timActiveMask[4] = {0U, 0U, 0U, 0U};
+static bool             g_plc_hal_safeOutputsApplied = false;
+
+static int tim_bank_index(TIM_HandleTypeDef *p_htim)
+{
+    if (p_htim == &htim1) { return 0; }
+    if (p_htim == &htim3) { return 1; }
+    if (p_htim == &htim4) { return 2; }
+    if (p_htim == &htim8) { return 3; }
+    return -1;
+}
+
+static uint32_t tim_clock_hz(TIM_HandleTypeDef *p_htim)
+{
+    RCC_ClkInitTypeDef clk = {0};
+    uint32_t lat = 0U;
+    HAL_RCC_GetClockConfig(&clk, &lat);
+    if (p_htim == &htim1 || p_htim == &htim8) {
+        uint32_t pclk2 = HAL_RCC_GetPCLK2Freq();
+        return (clk.APB2CLKDivider == RCC_HCLK_DIV1) ? pclk2 : (2U * pclk2);
+    }
+    uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+    return (clk.APB1CLKDivider == RCC_HCLK_DIV1) ? pclk1 : (2U * pclk1);
+}
+
 static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
 {
     if (dioNum >= PLC_DIO_MAX_INDEX || kDioMap[dioNum].p_port == NULL) {
@@ -163,6 +210,10 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
         return;
     }
 
+    if (g_plc_hal_dioMode[dioNum] == DIO_MODE_SOFTPWM && targetMode != DIO_MODE_SOFTPWM) {
+        g_plc_hal_softPwm[dioNum].active = 0U;
+    }
+
     GPIO_InitTypeDef gpioInit = {0};
     gpioInit.Pin  = kDioMap[dioNum].pin;
     gpioInit.Pull = GPIO_NOPULL;
@@ -170,7 +221,7 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
     if (targetMode == DIO_MODE_INPUT) {
         gpioInit.Mode = GPIO_MODE_INPUT;
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
-    } else if (targetMode == DIO_MODE_OUTPUT) {
+    } else if (targetMode == DIO_MODE_OUTPUT || targetMode == DIO_MODE_SOFTPWM) {
         gpioInit.Mode  = GPIO_MODE_OUTPUT_PP;
         gpioInit.Speed = GPIO_SPEED_FREQ_LOW;
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
@@ -178,6 +229,11 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
         gpioInit.Mode      = GPIO_MODE_AF_PP;
         gpioInit.Speed     = GPIO_SPEED_FREQ_HIGH;
         gpioInit.Alternate = kDioMap[dioNum].gpioAf;
+        HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
+    } else if (targetMode == DIO_MODE_PWM_ALT && kDioMap[dioNum].p_altHtim != NULL) {
+        gpioInit.Mode      = GPIO_MODE_AF_PP;
+        gpioInit.Speed     = GPIO_SPEED_FREQ_HIGH;
+        gpioInit.Alternate = kDioMap[dioNum].altGpioAf;
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
     }
 
@@ -224,33 +280,193 @@ static void hal_ao_write(uint16_t channel, int32_t val)
     }
 }
 
-static uint8_t hal_pwm_set(uint16_t channel, int32_t freq_hz, float dutyPct)
+void PLC_HAL_SoftPwmTick1ms(void)
+{
+    for (uint16_t ch = 2U; ch < PLC_DIO_MAX_INDEX; ch++) {
+        PlcSoftPwmSlot_t *p = &g_plc_hal_softPwm[ch];
+        if (p->active == 0U || kDioMap[ch].p_port == NULL) {
+            continue;
+        }
+        uint32_t period = p->periodMs;
+        if (period == 0U) {
+            continue;
+        }
+        uint32_t cnt = p->counterMs;
+        uint32_t on  = p->onMs;
+        if (cnt < on) {
+            kDioMap[ch].p_port->BSRR = (uint32_t)kDioMap[ch].pin;
+        } else {
+            kDioMap[ch].p_port->BSRR = ((uint32_t)kDioMap[ch].pin << 16U);
+        }
+        cnt++;
+        if (cnt >= period) {
+            cnt = 0U;
+        }
+        p->counterMs = cnt;
+    }
+}
+
+static void stop_all_pwm_outputs(void)
+{
+    for (uint16_t ch = 0U; ch < PLC_DIO_MAX_INDEX; ch++) {
+        g_plc_hal_softPwm[ch].active    = 0U;
+        g_plc_hal_softPwm[ch].onMs      = 0U;
+        g_plc_hal_softPwm[ch].counterMs = 0U;
+    }
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0U);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, 0U);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0U);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_2, 0U);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_3, 0U);
+    __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_4, 0U);
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_1, 0U);
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_2, 0U);
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_3, 0U);
+    __HAL_TIM_SET_COMPARE(&htim4, TIM_CHANNEL_4, 0U);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_1, 0U);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_2, 0U);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_3, 0U);
+    __HAL_TIM_SET_COMPARE(&htim8, TIM_CHANNEL_4, 0U);
+    for (int i = 0; i < 4; i++) {
+        g_plc_hal_timFreqHz[i]     = 0.0f;
+        g_plc_hal_timActiveMask[i] = 0U;
+    }
+}
+
+static uint8_t hal_pwm_set(uint16_t channel, uint8_t modeFlags, float freqHz, float dutyPct, uint8_t enabled)
 {
     uint16_t dioNum = channel;
-    if (channel < PLC_PWM_COUNT) {
+    if ((modeFlags & VM_PWM_FLAG_DIRECT_DIO) == 0U && channel < PLC_PWM_COUNT) {
         dioNum = kPwmIndexToDio[channel];
     }
-    if (dioNum >= PLC_DIO_MAX_INDEX || kDioMap[dioNum].p_htim == NULL) {
+    if (dioNum >= PLC_DIO_MAX_INDEX || kDioMap[dioNum].p_port == NULL) {
         return 0U;
     }
 
-    ensure_dio_mode(dioNum, DIO_MODE_PWM);
+    bool isSoft = ((modeFlags & VM_PWM_FLAG_SOFT) != 0U);
 
-    TIM_HandleTypeDef *p_htim = kDioMap[dioNum].p_htim;
-    if (freq_hz > 0) {
-        uint32_t arr = (PLC_PWM_TIM_CLK_HZ / (uint32_t)freq_hz);
-        if (arr < 2U)     { arr = 2U; }
-        if (arr > 65536U) { arr = 65536U; }
-        __HAL_TIM_SET_AUTORELOAD(p_htim, arr - 1U);
-    }
+    if (isnan(dutyPct) || isinf(dutyPct)) { dutyPct = 0.0f; }
+    if (isnan(freqHz)  || isinf(freqHz))  { freqHz  = 0.0f; }
 
     float clamped = dutyPct;
     if (clamped < 0.0f)        { clamped = 0.0f; }
     else if (clamped > 100.0f) { clamped = 100.0f; }
 
-    uint32_t arr     = __HAL_TIM_GET_AUTORELOAD(p_htim);
-    uint32_t compare = (uint32_t)((clamped / 100.0f) * (float)arr);
-    __HAL_TIM_SET_COMPARE(p_htim, kDioMap[dioNum].timChannel, compare);
+    /* Software PWM mode (any valid DO2..DO27, 0.05..20 Hz) */
+    if (isSoft) {
+        PlcSoftPwmSlot_t *p = &g_plc_hal_softPwm[dioNum];
+        if (enabled == 0U || freqHz <= 0.0f) {
+            if (p->active != 0U) {
+                p->active    = 0U;
+                p->onMs      = 0U;
+                p->counterMs = 0U;
+                HAL_GPIO_WritePin(kDioMap[dioNum].p_port, kDioMap[dioNum].pin, GPIO_PIN_RESET);
+            }
+            return 0U;
+        }
+        ensure_dio_mode(dioNum, DIO_MODE_SOFTPWM);
+        float fClamped = freqHz;
+        if (fClamped < 0.05f) { fClamped = 0.05f; }
+        if (fClamped > 20.0f) { fClamped = 20.0f; }
+        uint32_t periodMs = (uint32_t)lroundf(1000.0f / fClamped);
+        if (periodMs < 50U)    { periodMs = 50U; }
+        if (periodMs > 20000U) { periodMs = 20000U; }
+        uint32_t onMs = (clamped <= 0.0f) ? 0U :
+                        (clamped >= 100.0f) ? periodMs :
+                        (uint32_t)lroundf((clamped / 100.0f) * (float)periodMs);
+        p->periodMs = periodMs;
+        p->onMs     = onMs;
+        p->active   = 1U;
+        return (clamped > 0.0f) ? 1U : 0U;
+    }
+
+    /* Hardware Timer PWM mode */
+    if (kDioMap[dioNum].p_htim == NULL) {
+        return 0U;
+    }
+
+    /* When disabled or freqHz <= 0, turn off output cleanly WITHOUT hijacking GPIO or clobbering ARR */
+    if (enabled == 0U || freqHz <= 0.0f) {
+        if (g_plc_hal_dioMode[dioNum] == DIO_MODE_PWM) {
+            __HAL_TIM_SET_COMPARE(kDioMap[dioNum].p_htim, kDioMap[dioNum].timChannel, 0U);
+            int bi = tim_bank_index(kDioMap[dioNum].p_htim);
+            if (bi >= 0) { g_plc_hal_timActiveMask[bi] &= (uint16_t)~(1U << (dioNum & 0x0FU)); }
+        } else if (g_plc_hal_dioMode[dioNum] == DIO_MODE_PWM_ALT && kDioMap[dioNum].p_altHtim != NULL) {
+            __HAL_TIM_SET_COMPARE(kDioMap[dioNum].p_altHtim, kDioMap[dioNum].altTimChannel, 0U);
+            int bi = tim_bank_index(kDioMap[dioNum].p_altHtim);
+            if (bi >= 0) { g_plc_hal_timActiveMask[bi] &= (uint16_t)~(1U << (dioNum & 0x0FU)); }
+        }
+        return 0U;
+    }
+
+    /* Select primary timer or alternate timer (TIM8 on DIO9..12) to avoid frequency conflicts */
+    TIM_HandleTypeDef *p_htim     = kDioMap[dioNum].p_htim;
+    uint32_t           timChannel = kDioMap[dioNum].timChannel;
+    PlcDioMode_t       pwmMode    = DIO_MODE_PWM;
+
+    if (kDioMap[dioNum].p_altHtim != NULL) {
+        int primIdx = tim_bank_index(p_htim);
+        int altIdx  = tim_bank_index(kDioMap[dioNum].p_altHtim);
+        uint16_t pinBit = (uint16_t)(1U << (dioNum & 0x0FU));
+        bool primBusyOther = (primIdx >= 0) && ((g_plc_hal_timActiveMask[primIdx] & ~pinBit) != 0U);
+        bool primMatches   = (primIdx >= 0) && (fabsf(g_plc_hal_timFreqHz[primIdx] - freqHz) <= (freqHz * 0.002f + 0.05f));
+        bool altFreeOrMatch = (altIdx >= 0) &&
+            (((g_plc_hal_timActiveMask[altIdx] & ~pinBit) == 0U) ||
+             (fabsf(g_plc_hal_timFreqHz[altIdx] - freqHz) <= (freqHz * 0.002f + 0.05f)));
+        if (primBusyOther && !primMatches && altFreeOrMatch) {
+            p_htim     = kDioMap[dioNum].p_altHtim;
+            timChannel = kDioMap[dioNum].altTimChannel;
+            pwmMode    = DIO_MODE_PWM_ALT;
+            if (primIdx >= 0) { g_plc_hal_timActiveMask[primIdx] &= (uint16_t)~pinBit; }
+        } else if (altIdx >= 0) {
+            g_plc_hal_timActiveMask[altIdx] &= (uint16_t)~pinBit;
+        }
+    }
+
+    ensure_dio_mode(dioNum, pwmMode);
+
+    int bankIdx = tim_bank_index(p_htim);
+    if (bankIdx >= 0) {
+        g_plc_hal_timActiveMask[bankIdx] |= (uint16_t)(1U << (dioNum & 0x0FU));
+    }
+
+    /* Recompute PSC and ARR only when frequency actually changes (ARPE = 1 prevents glitches) */
+    if (bankIdx < 0 || fabsf(g_plc_hal_timFreqHz[bankIdx] - freqHz) > (freqHz * 0.0005f + 0.01f)) {
+        uint32_t clkHz = tim_clock_hz(p_htim);
+        double rawTicks = (double)clkHz / (double)freqHz;
+        if (rawTicks < 2.0) { rawTicks = 2.0; }
+        if (rawTicks > (65536.0 * 65535.0)) { rawTicks = 65536.0 * 65535.0; }
+        uint64_t totalTicks = (uint64_t)llround(rawTicks);
+        /* Keep periodTicks <= 65535 so ARR <= 65534 and ARR+1 (100% duty) never overflows 16-bit CCR */
+        uint32_t psc = (uint32_t)((totalTicks - 1ULL) / 65535ULL);
+        if (psc > 65535U) { psc = 65535U; }
+        uint32_t periodTicks = (uint32_t)((totalTicks + ((uint64_t)(psc + 1U) / 2ULL)) / (uint64_t)(psc + 1U));
+        if (periodTicks < 2U)     { periodTicks = 2U; }
+        if (periodTicks > 65535U) { periodTicks = 65535U; }
+        uint32_t arr = periodTicks - 1U;
+
+        uint32_t oldPsc = p_htim->Instance->PSC;
+        __HAL_TIM_SET_PRESCALER(p_htim, psc);
+        __HAL_TIM_SET_AUTORELOAD(p_htim, arr);
+        if (oldPsc != psc) {
+            p_htim->Instance->EGR = TIM_EGR_UG;
+        }
+        if (bankIdx >= 0) {
+            g_plc_hal_timFreqHz[bankIdx] = freqHz;
+        }
+    }
+
+    uint32_t arr = __HAL_TIM_GET_AUTORELOAD(p_htim);
+    uint32_t compare;
+    if (clamped <= 0.0f) {
+        compare = 0U;
+    } else if (clamped >= 100.0f) {
+        compare = arr + 1U; /* True 100.0% DC HIGH in PWM1 upcounting mode */
+    } else {
+        compare = (uint32_t)lroundf((clamped / 100.0f) * (float)(arr + 1U));
+        if (compare > (arr + 1U)) { compare = arr + 1U; }
+    }
+    __HAL_TIM_SET_COMPARE(p_htim, timChannel, compare);
     return (clamped > 0.0f) ? 1U : 0U;
 }
 
@@ -403,19 +619,29 @@ static void recover_i2c1(void)
 
 static uint64_t          g_plc_hal_retRam[PLC_HAL_RET_SLOTS];
 static volatile bool     g_plc_hal_retDirty[PLC_HAL_RET_SLOTS];
+static uint32_t          g_plc_hal_retLastFlushMs[PLC_HAL_RET_SLOTS];
+static bool              g_plc_hal_retHeaderWritten = false;
+#define PLC_HAL_RET_FLUSH_MIN_MS 5000U
 
 static void retentive_load_from_eeprom(void)
 {
     memset(g_plc_hal_retRam, 0, sizeof(g_plc_hal_retRam));
     memset((void *)g_plc_hal_retDirty, 0, sizeof(g_plc_hal_retDirty));
+    memset(g_plc_hal_retLastFlushMs, 0, sizeof(g_plc_hal_retLastFlushMs));
+    g_plc_hal_retHeaderWritten = false;
     if (!g_plc_hal_eepromReady) {
         return;
     }
+    PlcEepromRetHeader_t hdr = {0};
     eeprom_lock();
-    for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
-        uint32_t addr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)i * sizeof(uint64_t));
-        if ((addr + sizeof(uint64_t)) <= PLC_HAL_EEPROM_CFG_ADDR) {
-            BL24C256A_Read(&g_plc_hal_eeprom, (uint16_t)addr, (uint8_t *)&g_plc_hal_retRam[i], sizeof(uint64_t));
+    Bl24c256aStatus_t hst = BL24C256A_READ_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_RET_HDR_ADDR, &hdr);
+    if (hst == BL24C256A_OK && hdr.magic == PLC_HAL_EEPROM_RET_MAGIC) {
+        g_plc_hal_retHeaderWritten = true;
+        for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
+            uint32_t addr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)i * sizeof(uint64_t));
+            if ((addr + sizeof(uint64_t)) <= PLC_HAL_EEPROM_RET_HDR_ADDR) {
+                BL24C256A_Read(&g_plc_hal_eeprom, (uint16_t)addr, (uint8_t *)&g_plc_hal_retRam[i], sizeof(uint64_t));
+            }
         }
     }
     eeprom_unlock();
@@ -426,14 +652,31 @@ static void retentive_flush_one_dirty(void)
     if (!g_plc_hal_eepromReady) {
         return;
     }
+    uint32_t nowMs = HAL_GetTick();
     for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
-        if (g_plc_hal_retDirty[i]) {
+        if (g_plc_hal_retDirty[i] &&
+            (g_plc_hal_retLastFlushMs[i] == 0U || (nowMs - g_plc_hal_retLastFlushMs[i]) >= PLC_HAL_RET_FLUSH_MIN_MS)) {
             uint64_t val = g_plc_hal_retRam[i];
-            g_plc_hal_retDirty[i] = false;
+            g_plc_hal_retDirty[i]       = false;
+            g_plc_hal_retLastFlushMs[i] = nowMs;
             uint32_t addr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)i * sizeof(uint64_t));
-            if ((addr + sizeof(uint64_t)) <= PLC_HAL_EEPROM_CFG_ADDR) {
+            if ((addr + sizeof(uint64_t)) <= PLC_HAL_EEPROM_RET_HDR_ADDR) {
                 eeprom_lock();
-                BL24C256A_Update(&g_plc_hal_eeprom, (uint16_t)addr, (const uint8_t *)&val, sizeof(val));
+                if (!g_plc_hal_retHeaderWritten) {
+                    /* Initialize untouched slots to 0 before marking header valid */
+                    uint64_t zeroVal = 0ULL;
+                    for (uint16_t j = 0U; j < PLC_HAL_RET_SLOTS; j++) {
+                        uint32_t zAddr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)j * sizeof(uint64_t));
+                        uint64_t v = (j == i) ? val : g_plc_hal_retRam[j];
+                        BL24C256A_Update(&g_plc_hal_eeprom, (uint16_t)zAddr, (const uint8_t *)&v, sizeof(zeroVal));
+                    }
+                    PlcEepromRetHeader_t hdr = { .magic = PLC_HAL_EEPROM_RET_MAGIC, .version = 1U };
+                    if (BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_RET_HDR_ADDR, &hdr) == BL24C256A_OK) {
+                        g_plc_hal_retHeaderWritten = true;
+                    }
+                } else {
+                    BL24C256A_Update(&g_plc_hal_eeprom, (uint16_t)addr, (const uint8_t *)&val, sizeof(val));
+                }
                 eeprom_unlock();
             }
             break;
@@ -594,6 +837,23 @@ static void poll_comm_mode_switch(void)
         } else if ((nowMs - g_plc_hal_modeHoldStartMs) >= PLC_MODE_HOLD_MS) {
             bool switchToEth = !PLC_HAL_IsEthMode();
             VM_SetState(&g_plc_hal_vm, VM_STATE_STOPPED);
+
+            /* Persist commMode in EEPROM so USB/ETH mode survives power cycles */
+            g_plc_hal_unitConfig.commMode = switchToEth ? 1U : 0U;
+            if (g_plc_hal_eepromReady) {
+                PlcEepromUnitConfig_t rec;
+                memset(&rec, 0, sizeof(rec));
+                rec.magic  = PLC_HAL_EEPROM_CFG_MAGIC;
+                rec.config = g_plc_hal_unitConfig;
+                memcpy(rec.password, g_plc_hal_password, sizeof(rec.password));
+                rec.crc32  = unit_config_crc32(&rec);
+                eeprom_lock();
+                if (BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_CFG_ADDR, &rec) != BL24C256A_OK) {
+                    recover_i2c1();
+                    BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_CFG_ADDR, &rec);
+                }
+                eeprom_unlock();
+            }
 
             HAL_PWR_EnableBkUpAccess();
             RTC->BKP2R = switchToEth ? PLC_ETH_BKP_MAGIC : 0U;
@@ -1529,7 +1789,8 @@ static void load_saved_program_from_eeprom(void)
                        g_plc_hal_vm.imageBuf,
                        hdr.imageSizeBytes) == BL24C256A_OK) {
         if (VM_LoadImage(&g_plc_hal_vm, g_plc_hal_vm.imageBuf, hdr.imageSizeBytes) == VM_OK) {
-            VM_SetState(&g_plc_hal_vm, VM_STATE_RUNNING);
+            VM_SetState(&g_plc_hal_vm,
+                        (g_plc_hal_unitConfig.bootMode != 0U) ? VM_STATE_STOPPED : VM_STATE_RUNNING);
         }
     }
 }
@@ -1663,8 +1924,45 @@ static void set_default_unit_config(void)
     g_plc_hal_unitConfig.watchdogEnabled   = 1U;
     g_plc_hal_unitConfig.rs485Mode         = (uint8_t)PROT_RS485_MODE_MARAPROT;
     g_plc_hal_unitConfig.rs485BaudIndex    = 4U;
+    g_plc_hal_unitConfig.commMode          = PLC_HAL_IsEthMode() ? 1U : 0U;
+    g_plc_hal_unitConfig.ntpEnabled        = 0U; /* Opt-in, OFF by default */
+    strncpy(g_plc_hal_unitConfig.ntpServer, "pool.ntp.org", sizeof(g_plc_hal_unitConfig.ntpServer) - 1U);
     strncpy(g_plc_hal_password, "admin", PROT_MAX_PASSWORD_BYTES);
     g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
+}
+
+void PLC_HAL_SyncCommModeFromEeprom(void)
+{
+    /* Called early in main() right after MX_I2C1_Init(), before FreeRTOS/ETH/USB init.
+     * On cold power-on RTC->BKP2R is 0; if EEPROM says ETH mode (1), set BKP2R and reboot
+     * cleanly into the 150 MHz ETH clock tree. */
+    Bl24c256aDev_t dev;
+    bool ready = (BL24C256A_Init(&dev, &hi2c1, 0U) == BL24C256A_OK);
+    if (!ready) {
+        for (uint8_t addrPins = 0U; addrPins <= BL24C256A_ADDR_PINS_MAX; addrPins++) {
+            if (BL24C256A_Init(&dev, &hi2c1, addrPins) == BL24C256A_OK) {
+                ready = true;
+                break;
+            }
+        }
+    }
+    if (!ready) {
+        return;
+    }
+
+    PlcEepromUnitConfig_t rec;
+    if (BL24C256A_READ_STRUCT(&dev, PLC_HAL_EEPROM_CFG_ADDR, &rec) == BL24C256A_OK &&
+        rec.magic == PLC_HAL_EEPROM_CFG_MAGIC &&
+        rec.crc32 == unit_config_crc32(&rec)) {
+        bool wantEth = (rec.config.commMode != 0U);
+        bool curEth  = PLC_HAL_IsEthMode();
+        if (wantEth != curEth) {
+            HAL_PWR_EnableBkUpAccess();
+            RTC->BKP2R = wantEth ? PLC_ETH_BKP_MAGIC : 0U;
+            __DSB();
+            NVIC_SystemReset();
+        }
+    }
 }
 
 void PLC_HAL_LoadUnitConfig(void)
@@ -1722,8 +2020,11 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     if (p_cfg == NULL) {
         return;
     }
+    uint8_t preservedCommMode = g_plc_hal_unitConfig.commMode;
     g_plc_hal_unitConfig = *p_cfg;
+    g_plc_hal_unitConfig.commMode = preservedCommMode;
     g_plc_hal_unitConfig.unitName[sizeof(g_plc_hal_unitConfig.unitName) - 1U] = '\0';
+    g_plc_hal_unitConfig.ntpServer[sizeof(g_plc_hal_unitConfig.ntpServer) - 1U] = '\0';
     if (g_plc_hal_unitConfig.tcpPort == 0U) {
         g_plc_hal_unitConfig.tcpPort = PLC_ETH_TCP_PORT;
     }
@@ -1735,6 +2036,9 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     sync_prot_unit_config(&g_plc_hal_prot);
     sync_prot_unit_config(&g_plc_hal_rs485Prot);
     rs485_apply_uart_config();
+    SNTP_Client_Configure(g_plc_hal_unitConfig.ntpEnabled != 0U,
+                          g_plc_hal_unitConfig.ntpServer,
+                          hal_rtc_set_unix_sec);
 
     if (g_plc_hal_eepromReady) {
         PlcEepromUnitConfig_t rec;
@@ -1794,6 +2098,9 @@ bool PLC_HAL_Init(void)
     if (ethMode) {
         g_plc_hal_tcpTxSem = osSemaphoreNew(1U, 0U, NULL);
         tcpip_callback(tcp_server_init_cb, NULL);
+        SNTP_Client_Configure(g_plc_hal_unitConfig.ntpEnabled != 0U,
+                              g_plc_hal_unitConfig.ntpServer,
+                              hal_rtc_set_unix_sec);
     }
 
     ProtTransport_t transport = {
@@ -1887,7 +2194,9 @@ void PLC_HAL_PollProtocol(void)
 
     // If an upload just committed successfully, persist the EEPROM header
     if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage && g_plc_hal_eepromReady) {
+        stop_all_pwm_outputs();
         memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
+        g_plc_hal_safeOutputsApplied = false;
         reset_shield_peripherals();
         PlcEepromHeader_t hdr = {
             .magic          = PLC_HAL_EEPROM_MAGIC,
@@ -1930,13 +2239,17 @@ static void update_status_indicator_leds(void)
 
 static void force_safe_outputs(void)
 {
+    stop_all_pwm_outputs();
     uint8_t fltPin = g_plc_hal_unitConfig.faultOutputPin;
     uint8_t estPin = g_plc_hal_unitConfig.estopOutputPin;
     for (uint16_t ch = 0U; ch < PLC_DIO_MAX_INDEX; ch++) {
         if (ch == fltPin || ch == estPin) {
             continue;
         }
-        if (g_plc_hal_dioMode[ch] == DIO_MODE_OUTPUT || g_plc_hal_dioMode[ch] == DIO_MODE_PWM) {
+        if (g_plc_hal_dioMode[ch] == DIO_MODE_OUTPUT ||
+            g_plc_hal_dioMode[ch] == DIO_MODE_PWM ||
+            g_plc_hal_dioMode[ch] == DIO_MODE_PWM_ALT ||
+            g_plc_hal_dioMode[ch] == DIO_MODE_SOFTPWM) {
             hal_do_write(ch, 0U);
         }
     }
@@ -1953,9 +2266,14 @@ void PLC_HAL_StepVmTick(uint32_t tick5msCount)
 
     VmRunState_t st = VM_GetState(&g_plc_hal_vm);
     if (st != VM_STATE_RUNNING && st != VM_STATE_ESTOP) {
+        if (g_plc_hal_unitConfig.safeOutputsOnStop != 0U && !g_plc_hal_safeOutputsApplied) {
+            force_safe_outputs();
+            g_plc_hal_safeOutputsApplied = true;
+        }
         update_status_indicator_leds();
         return;
     }
+    g_plc_hal_safeOutputsApplied = false;
 
     VM_CheckEStop(&g_plc_hal_vm);
     update_status_indicator_leds();
@@ -2009,6 +2327,10 @@ void PLC_HAL_StepCommIo(void)
         if (g_plc_hal_eepromMutex != NULL && osKernelGetState() == osKernelRunning) {
             osMutexRelease(g_plc_hal_eepromMutex);
         }
+    }
+
+    if (PLC_HAL_IsEthMode()) {
+        SNTP_Client_Poll(nowMs);
     }
 
     retentive_flush_one_dirty();

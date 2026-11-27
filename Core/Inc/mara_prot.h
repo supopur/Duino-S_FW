@@ -30,7 +30,7 @@ extern "C" {
 #define PROT_AUTH_CHALLENGE_BYTES  16U
 #define PROT_AUTH_KEY_BYTES        32U
 #define PROT_MAX_PASSWORD_BYTES    32U
-#define PROT_UNIT_CONFIG_BYTES     50U
+#define PROT_UNIT_CONFIG_BYTES     84U
 #define PROT_MAX_MODBUS_MAP_ENTRIES 64U
 
 typedef enum {
@@ -81,6 +81,9 @@ typedef struct {
     uint8_t  watchdogEnabled;
     uint8_t  rs485Mode;
     uint8_t  rs485BaudIndex;
+    uint8_t  commMode;       /* 0 = USB CDC, 1 = Ethernet LwIP (persisted in EEPROM) */
+    uint8_t  ntpEnabled;     /* 0 = OFF (default), 1 = ON */
+    char     ntpServer[32];  /* Null-terminated hostname/IPv4, default "pool.ntp.org" */
 } ProtUnitConfig_t;
 
 typedef enum {

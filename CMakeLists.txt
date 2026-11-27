@@ -56,6 +56,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/plc_hal.c
     Core/Src/rest_client.c
     Core/Src/sht40.c
+    Core/Src/sntp_client.c
     Core/Src/tmp75.c
 )
 

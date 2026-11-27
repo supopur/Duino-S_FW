@@ -22,7 +22,9 @@ uint32_t HW_DWT_Micros(void)
     if (!g_dwt_initialized) {
         HW_DWT_EnsureInit();
     }
-    return DWT->CYCCNT / 168U;
+    uint32_t mhz = SystemCoreClock / 1000000U;
+    if (mhz == 0U) { mhz = 168U; }
+    return DWT->CYCCNT / mhz;
 }
 
 void HW_DWT_DelayUs(uint32_t us)
@@ -30,8 +32,10 @@ void HW_DWT_DelayUs(uint32_t us)
     if (!g_dwt_initialized) {
         HW_DWT_EnsureInit();
     }
+    uint32_t mhz = SystemCoreClock / 1000000U;
+    if (mhz == 0U) { mhz = 168U; }
     uint32_t start = DWT->CYCCNT;
-    uint32_t ticks = us * 168U;
+    uint32_t ticks = us * mhz;
     while ((DWT->CYCCNT - start) < ticks) {
         __NOP();
     }
@@ -44,8 +48,12 @@ void HW_TIM7_EnsureInit(void)
     }
     __HAL_RCC_TIM7_CLK_ENABLE();
 
+    uint32_t apb1TimClk = 2U * HAL_RCC_GetPCLK1Freq();
+    uint32_t psc = (apb1TimClk / 1000000U);
+    if (psc > 0U) { psc -= 1U; }
+
     TIM7->CR1  = TIM_CR1_OPM | TIM_CR1_URS;
-    TIM7->PSC  = 83U; // 84 MHz APB1 timer clock / 84 = 1 MHz (1 us)
+    TIM7->PSC  = (uint16_t)psc; // Dynamic 1 MHz (1 us) in both 168 MHz USB and 150 MHz ETH modes
     TIM7->ARR  = 10U;
     TIM7->EGR  = TIM_EGR_UG;
     TIM7->SR   = 0U;

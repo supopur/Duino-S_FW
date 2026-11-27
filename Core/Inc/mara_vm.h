@@ -135,6 +135,9 @@ typedef enum {
     VM_IO_PWM = 4
 } VmIoKind_t;
 
+#define VM_PWM_FLAG_SOFT       0x01U
+#define VM_PWM_FLAG_DIRECT_DIO 0x02U
+
 typedef enum {
     VM_COMM_TMP75      = 1,
     VM_COMM_DS18B20    = 2,
@@ -160,7 +163,7 @@ typedef struct {
     void     (*do_write)(uint16_t channel, uint8_t val);
     int32_t  (*ai_read)(uint16_t channel);
     void     (*ao_write)(uint16_t channel, int32_t val);
-    uint8_t  (*pwm_set)(uint16_t channel, int32_t freq_hz, float dutyPct);
+    uint8_t  (*pwm_set)(uint16_t channel, uint8_t modeFlags, float freqHz, float dutyPct, uint8_t enabled);
     uint32_t (*time_micros)(void);
     int64_t  (*rtc_unix_sec)(void);
     uint32_t (*rng_next)(void);

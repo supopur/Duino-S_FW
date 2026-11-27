@@ -109,12 +109,16 @@ int main(void)
   MX_CRC_Init();
   MX_DAC_Init();
   MX_I2C1_Init();
+  /* Sync persisted USB/ETH connection mode from EEPROM on cold power-up */
+  PLC_HAL_SyncCommModeFromEeprom();
   MX_IWDG_Init();
   MX_RNG_Init();
   MX_RTC_Init();
   MX_SPI1_Init();
+  MX_TIM1_Init();
   MX_TIM3_Init();
   MX_TIM4_Init();
+  MX_TIM8_Init();
   MX_USART3_UART_Init();
   /* USER CODE BEGIN 2 */
   /* Freeze IWDG when halted in debugger */
@@ -131,13 +135,16 @@ int main(void)
   /* Start 4-channel continuous ADC1 DMA into plc_adc_raw[] */
   HAL_ADC_Start_DMA(&hadc1, (uint32_t *)plc_adc_raw, 4);
 
-  /* Start DAC channels 1 & 2 at mid-scale (~1.65V) */
+  /* Start DAC channels 1 & 2 at safe 0V (direct 0..3.3V MCU pins) */
   HAL_DAC_Start(&hdac, DAC_CHANNEL_1);
   HAL_DAC_Start(&hdac, DAC_CHANNEL_2);
-  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, 2048);
-  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_2, DAC_ALIGN_12B_R, 2048);
+  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_1, DAC_ALIGN_12B_R, 0);
+  HAL_DAC_SetValue(&hdac, DAC_CHANNEL_2, DAC_ALIGN_12B_R, 0);
 
-  /* Start PWM outputs on TIM3 (DIO9-12) and TIM4 (DIO4-7) */
+  /* Start hardware PWM timers at 0% duty (pins remain GPIO until enabled) */
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_3);
@@ -147,6 +154,11 @@ int main(void)
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_3);
   HAL_TIM_PWM_Start(&htim4, TIM_CHANNEL_4);
+
+  HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_1);
+  HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_2);
+  HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_3);
+  HAL_TIM_PWM_Start(&htim8, TIM_CHANNEL_4);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -233,9 +245,10 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   /* USER CODE BEGIN Callback 0 */
 
   /* USER CODE END Callback 0 */
-  if (htim->Instance == TIM1)
+  if (htim->Instance == TIM6)
   {
     HAL_IncTick();
+    PLC_HAL_SoftPwmTick1ms();
   }
   /* USER CODE BEGIN Callback 1 */
 

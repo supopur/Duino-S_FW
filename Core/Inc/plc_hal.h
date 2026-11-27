@@ -16,14 +16,22 @@ extern "C" {
 #define PLC_HAL_MODEL_ID         0x0407U
 #define PLC_HAL_CDC_RX_BUF_SIZE   2048U
 #define PLC_HAL_RS485_RX_BUF_SIZE 2048U
-#define PLC_HAL_EEPROM_HDR_ADDR  0x0000U
-#define PLC_HAL_EEPROM_IMG_ADDR  0x0020U
-#define PLC_HAL_EEPROM_RET_ADDR   0x7020U
-#define PLC_HAL_EEPROM_MBMAP_ADDR 0x7C00U
-#define PLC_HAL_EEPROM_CFG_ADDR   0x7F80U
-#define PLC_HAL_EEPROM_MAGIC      0x4D464C45U
-#define PLC_HAL_EEPROM_CFG_MAGIC  0x55434647U
-#define PLC_HAL_EEPROM_MBMAP_MAGIC 0x4D424D50U
+#define PLC_HAL_EEPROM_HDR_ADDR     0x0000U
+#define PLC_HAL_EEPROM_IMG_ADDR     0x0020U
+#define PLC_HAL_EEPROM_RET_ADDR     0x7020U
+#define PLC_HAL_EEPROM_RET_HDR_ADDR 0x7220U
+#define PLC_HAL_EEPROM_MBMAP_ADDR   0x7C00U
+#define PLC_HAL_EEPROM_CFG_ADDR     0x7F80U
+#define PLC_HAL_EEPROM_MAGIC        0x4D464C45U
+#define PLC_HAL_EEPROM_CFG_MAGIC    0x55434647U
+#define PLC_HAL_EEPROM_MBMAP_MAGIC  0x4D424D50U
+#define PLC_HAL_EEPROM_RET_MAGIC    0x52455431U
+
+// Sync persisted USB/ETH connection mode from EEPROM on cold power-up (call right after MX_I2C1_Init).
+void PLC_HAL_SyncCommModeFromEeprom(void);
+
+// 1ms tick hook for software time-proportioning PWM (SOFTPWM) channels.
+void PLC_HAL_SoftPwmTick1ms(void);
 
 // Load persisted unit/network configuration from EEPROM (call before MX_LWIP_Init).
 void PLC_HAL_LoadUnitConfig(void);

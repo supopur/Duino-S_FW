@@ -223,7 +223,19 @@ static void low_level_init(struct netif *netif)
   heth.Init.RxBuffLen = 1536;
 
   /* USER CODE BEGIN MACADDRESS */
-
+  /* Derive unique locally-administered MAC from STM32F407 96-bit UID */
+  {
+    uint32_t uid0 = HAL_GetUIDw0();
+    uint32_t uid1 = HAL_GetUIDw1();
+    uint32_t uid2 = HAL_GetUIDw2();
+    uint32_t hash = uid0 ^ (uid1 * 0x9E3779B1U) ^ (uid2 * 0x85EBCA77U);
+    MACAddr[0] = 0x02U; /* Locally administered unicast */
+    MACAddr[1] = 0x4DU; /* 'M' */
+    MACAddr[2] = 0x46U; /* 'F' */
+    MACAddr[3] = (uint8_t)((hash >> 16) & 0xFFU);
+    MACAddr[4] = (uint8_t)((hash >> 8)  & 0xFFU);
+    MACAddr[5] = (uint8_t)(hash & 0xFFU);
+  }
   /* USER CODE END MACADDRESS */
 
   hal_eth_init_status = HAL_ETH_Init(&heth);
