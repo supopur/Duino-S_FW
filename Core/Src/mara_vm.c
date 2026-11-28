@@ -1080,14 +1080,108 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             }
             case VM_OP_SQRT:
             case VM_OP_SIN:
-            case VM_OP_COS: {
+            case VM_OP_COS:
+            case VM_OP_TAN:
+            case VM_OP_ASIN:
+            case VM_OP_ACOS:
+            case VM_OP_LN:
+            case VM_OP_LOG10:
+            case VM_OP_EXP: {
                 if (enabled) {
                     float a = read_float(p_vm, srcA);
                     float r = a;
-                    if (opcode == VM_OP_SQRT)      { r = (a >= 0.0f) ? sqrtf(a) : 0.0f; }
-                    else if (opcode == VM_OP_SIN)  { r = sinf(a); }
-                    else                           { r = cosf(a); }
+                    if (opcode == VM_OP_SQRT)       { r = (a >= 0.0f) ? sqrtf(a) : 0.0f; }
+                    else if (opcode == VM_OP_SIN)   { r = sinf(a); }
+                    else if (opcode == VM_OP_COS)   { r = cosf(a); }
+                    else if (opcode == VM_OP_TAN)   { r = tanf(a); }
+                    else if (opcode == VM_OP_ASIN)  { float c = (a < -1.0f) ? -1.0f : (a > 1.0f ? 1.0f : a); r = asinf(c); }
+                    else if (opcode == VM_OP_ACOS)  { float c = (a < -1.0f) ? -1.0f : (a > 1.0f ? 1.0f : a); r = acosf(c); }
+                    else if (opcode == VM_OP_LN)    { r = (a > 0.0f) ? logf(a) : 0.0f; }
+                    else if (opcode == VM_OP_LOG10) { r = (a > 0.0f) ? log10f(a) : 0.0f; }
+                    else                            { r = expf(a); }
                     write_float(p_vm, dst, r);
+                }
+                break;
+            }
+            case VM_OP_POW: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                if (enabled) {
+                    uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                    float a = read_float(p_vm, srcA);
+                    float b = read_float(p_vm, srcB);
+                    float r = powf(a, b);
+                    if (isnan(r) || isinf(r)) { r = 0.0f; }
+                    if ((uint8_t)(dst >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_FLOAT) {
+                        write_float(p_vm, dst, r);
+                    } else {
+                        write_int(p_vm, dst, (int32_t)r);
+                    }
+                }
+                break;
+            }
+            case VM_OP_ATAN2: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                if (enabled) {
+                    uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                    float y = read_float(p_vm, srcA);
+                    float x = read_float(p_vm, srcB);
+                    write_float(p_vm, dst, atan2f(y, x));
+                }
+                break;
+            }
+            case VM_OP_BITWISE: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                if (enabled) {
+                    uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                    uint32_t a = (uint32_t)read_int(p_vm, srcA);
+                    uint32_t b = (uint32_t)read_int(p_vm, srcB);
+                    uint32_t sh = b & 31U;
+                    uint32_t r = 0U;
+                    switch (flags) {
+                        case 0: r = a & b; break;
+                        case 1: r = a | b; break;
+                        case 2: r = a ^ b; break;
+                        case 3: r = ~a; break;
+                        case 4: r = a << sh; break;
+                        case 5: r = a >> sh; break;
+                        case 6: r = (sh == 0U) ? a : ((a << sh) | (a >> (32U - sh))); break;
+                        case 7: r = (sh == 0U) ? a : ((a >> sh) | (a << (32U - sh))); break;
+                        case 8: r = a | (1U << sh); break;
+                        case 9: r = a & ~(1U << sh); break;
+                        case 10: r = (a >> sh) & 1U; break;
+                        default: r = a; break;
+                    }
+                    if ((uint8_t)(dst >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_BOOL) {
+                        write_bool(p_vm, dst, (r != 0U) ? 1U : 0U);
+                    } else {
+                        write_int(p_vm, dst, (int32_t)r);
+                    }
+                }
+                break;
+            }
+            case VM_OP_WORDSWAP: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                if (enabled) {
+                    uint16_t srcB   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                    uint16_t hiSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                    uint32_t w0 = (uint32_t)read_int(p_vm, srcA);
+                    uint32_t w1 = (uint32_t)read_int(p_vm, srcB);
+                    if (flags == 0U) {
+                        uint32_t packed = ((w1 & 0xFFFFU) << 16U) | (w0 & 0xFFFFU);
+                        write_int(p_vm, dst, (int32_t)packed);
+                    } else if (flags == 1U) {
+                        write_int(p_vm, dst, (int32_t)(w0 & 0xFFFFU));
+                        if (hiSlot != VM_SLOT_ALWAYS_ENABLED) {
+                            write_int(p_vm, hiSlot, (int32_t)((w0 >> 16U) & 0xFFFFU));
+                        }
+                    } else {
+                        uint32_t swapped = ((w0 & 0x00FFU) << 8U) | ((w0 & 0xFF00U) >> 8U);
+                        write_int(p_vm, dst, (int32_t)swapped);
+                    }
                 }
                 break;
             }
@@ -1551,20 +1645,31 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     uint8_t qOut  = 0U;
 
                     if (flags == 1U) {
-                        // TOF (Off-Delay)
-                        if (enabled) {
-                            if (inVal != 0U) {
-                                p_st->timer_ms = 0U;
-                            } else if (p_st->timer_ms < (uint32_t)pt_ms) {
+                        // TOF (Off-Delay) - latchedBool tracks whether IN has ever been 1
+                        if (!enabled) {
+                            p_st->timer_ms    = (uint32_t)pt_ms;
+                            p_st->latchedBool = 0U;
+                            qOut              = 0U;
+                        } else if (inVal != 0U) {
+                            p_st->latchedBool = 1U;
+                            p_st->timer_ms    = 0U;
+                            qOut              = 1U;
+                        } else if (p_st->latchedBool != 0U) {
+                            if (p_st->timer_ms < (uint32_t)pt_ms) {
                                 p_st->timer_ms += dt_ms;
                                 if (p_st->timer_ms > (uint32_t)pt_ms) {
                                     p_st->timer_ms = (uint32_t)pt_ms;
                                 }
                             }
-                            qOut = (inVal != 0U || p_st->timer_ms < (uint32_t)pt_ms) ? 1U : 0U;
+                            if (p_st->timer_ms >= (uint32_t)pt_ms) {
+                                p_st->latchedBool = 0U;
+                                qOut              = 0U;
+                            } else {
+                                qOut              = 1U;
+                            }
                         } else {
-                            p_st->timer_ms = (uint32_t)pt_ms;
-                            qOut = 0U;
+                            p_st->timer_ms = 0U;
+                            qOut           = 0U;
                         }
                     } else if (flags == 2U) {
                         // TP (Pulse)
@@ -1675,6 +1780,130 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 }
                 break;
             }
+            case VM_OP_F_TRIG: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    uint8_t cur  = enabled ? read_bool(p_vm, srcA) : 0U;
+                    uint8_t prev = p_vm->stateRam[stateIdx].prevBool;
+                    p_vm->stateRam[stateIdx].prevBool = cur;
+                    write_bool(p_vm, dst, (cur == 0U && prev != 0U) ? 1U : 0U);
+                }
+                break;
+            }
+            case VM_OP_TOGGLE: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t sSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t nqSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    uint8_t clkVal = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    uint8_t sVal   = (enabled && sSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, sSlot) != 0U) ? 1U : 0U;
+                    uint8_t rVal   = (enabled && rSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rSlot) != 0U) ? 1U : 0U;
+                    if (enabled) {
+                        if (rVal != 0U) {
+                            p_st->latchedBool = 0U;
+                        } else if (sVal != 0U) {
+                            p_st->latchedBool = 1U;
+                        } else if (clkVal != 0U && p_st->prevBool == 0U) {
+                            p_st->latchedBool ^= 1U;
+                        }
+                    }
+                    p_st->prevBool = clkVal;
+                    write_bool(p_vm, dst, p_st->latchedBool);
+                    if (nqSlot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_bool(p_vm, nqSlot, p_st->latchedBool ? 0U : 1U);
+                    }
+                }
+                break;
+            }
+            case VM_OP_TONR: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t ptSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t etSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    int32_t ptMs = read_int(p_vm, ptSlot);
+                    if (ptMs < 0) { ptMs = 0; }
+                    uint8_t inVal = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    uint8_t rVal  = (rSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rSlot) != 0U) ? 1U : 0U;
+                    if (rVal != 0U) {
+                        p_st->timer_ms = 0U;
+                    } else if (inVal != 0U) {
+                        if (p_st->timer_ms < (uint32_t)ptMs) {
+                            p_st->timer_ms += dt_ms;
+                            if (p_st->timer_ms > (uint32_t)ptMs) { p_st->timer_ms = (uint32_t)ptMs; }
+                        }
+                    }
+                    uint8_t qOut = (p_st->timer_ms >= (uint32_t)ptMs && ptMs > 0) ? 1U : 0U;
+                    write_bool(p_vm, dst, qOut);
+                    if (etSlot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_int(p_vm, etSlot, (int32_t)p_st->timer_ms);
+                    }
+                }
+                break;
+            }
+            case VM_OP_CTU: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    int32_t cv = (int32_t)p_st->timer_ms;
+                    int32_t pv = read_int(p_vm, pvSlot);
+                    uint8_t cuVal = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    uint8_t rVal  = (rSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rSlot) != 0U) ? 1U : 0U;
+                    if (rVal != 0U) {
+                        cv = 0;
+                    } else if (enabled && cuVal != 0U && p_st->prevBool == 0U) {
+                        cv++;
+                    }
+                    p_st->prevBool = cuVal;
+                    p_st->timer_ms = (uint32_t)cv;
+                    write_bool(p_vm, dst, (cv >= pv) ? 1U : 0U);
+                    if (cvSlot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_int(p_vm, cvSlot, cv);
+                    }
+                }
+                break;
+            }
+            case VM_OP_CTD: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t ldSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    int32_t cv = (int32_t)p_st->timer_ms;
+                    int32_t pv = read_int(p_vm, pvSlot);
+                    uint8_t cdVal = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    uint8_t ldVal = (ldSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, ldSlot) != 0U) ? 1U : 0U;
+                    if (ldVal != 0U) {
+                        cv = pv;
+                    } else if (enabled && cdVal != 0U && p_st->prevBool == 0U) {
+                        if (cv > 0) { cv--; }
+                    }
+                    p_st->prevBool = cdVal;
+                    p_st->timer_ms = (uint32_t)cv;
+                    write_bool(p_vm, dst, (cv <= 0) ? 1U : 0U);
+                    if (cvSlot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_int(p_vm, cvSlot, cv);
+                    }
+                }
+                break;
+            }
             case VM_OP_CTUD: {
                 nextPc = pc + 20U;
                 if (nextPc > p_vm->imageSizeBytes) { break; }
@@ -1762,6 +1991,283 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     int64_t ts = tz_local_to_utc(yr, (uint32_t)mon, (uint32_t)day, hr, min, sec, &tz);
                     write_long(p_vm, dst, ts);
                 }
+                break;
+            }
+            case VM_OP_WEEKLY_SCHED: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t onMin  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t offMin = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint8_t  qOut   = 0U;
+                if (enabled && p_vm->hal.rtc_unix_sec != NULL) {
+                    int64_t unixSec = p_vm->hal.rtc_unix_sec();
+                    int64_t days = (unixSec >= 0) ? (unixSec / 86400) : ((unixSec - 86399) / 86400);
+                    int32_t dow  = (int32_t)(((days + 3) % 7 + 7) % 7); // 0=Mon..6=Sun
+                    int32_t secOfDay = (int32_t)(unixSec - days * 86400);
+                    int32_t minOfDay = secOfDay / 60;
+                    if ((flags & (1U << (uint8_t)dow)) != 0U) {
+                        if (onMin <= offMin) {
+                            qOut = (minOfDay >= (int32_t)onMin && minOfDay < (int32_t)offMin) ? 1U : 0U;
+                        } else {
+                            qOut = (minOfDay >= (int32_t)onMin || minOfDay < (int32_t)offMin) ? 1U : 0U;
+                        }
+                    }
+                }
+                write_bool(p_vm, dst, qOut);
+                break;
+            }
+            case VM_OP_RAMP: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t upSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t dnSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t rstSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    float target = read_float(p_vm, srcA);
+                    float upRate = fabsf(read_float(p_vm, upSlot));
+                    float dnRate = fabsf(read_float(p_vm, dnSlot));
+                    uint8_t rst  = (rstSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rstSlot) != 0U) ? 1U : 0U;
+                    if (rst != 0U || p_st->latchedBool == 0U) {
+                        p_st->accFloat    = target;
+                        p_st->latchedBool = 1U;
+                    } else if (enabled) {
+                        float dt_s = (float)dt_ms * 0.001f;
+                        float cur  = p_st->accFloat;
+                        if (target > cur) {
+                            float step = (upRate > 0.0f) ? (upRate * dt_s) : (target - cur);
+                            cur = (cur + step >= target) ? target : (cur + step);
+                        } else if (target < cur) {
+                            float step = (dnRate > 0.0f) ? (dnRate * dt_s) : (cur - target);
+                            cur = (cur - step <= target) ? target : (cur - step);
+                        }
+                        p_st->accFloat = cur;
+                    }
+                    write_float(p_vm, dst, p_st->accFloat);
+                }
+                break;
+            }
+            case VM_OP_LUT: {
+                if ((pc + 12U) > p_vm->imageSizeBytes) { break; }
+                uint16_t errSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t count   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                nextPc = pc + 12U + (uint32_t)count * 8U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                if (enabled) {
+                    float xVal = read_float(p_vm, srcA);
+                    float yOut = 0.0f;
+                    uint8_t err = 1U;
+                    if (count > 0U) {
+                        if (flags == 0U) {
+                            // Exact Index
+                            for (uint16_t i = 0U; i < count; i++) {
+                                uint32_t xb = read_u32_le(&p_vm->imageBuf[pc + 12U + i * 8U]);
+                                uint32_t yb = read_u32_le(&p_vm->imageBuf[pc + 16U + i * 8U]);
+                                float xi = 0.0f, yi = 0.0f;
+                                memcpy(&xi, &xb, 4);
+                                memcpy(&yi, &yb, 4);
+                                if (fabsf(xi - xVal) < 0.5f) {
+                                    yOut = yi;
+                                    err = 0U;
+                                    break;
+                                }
+                            }
+                        } else {
+                            // Linear Interpolation
+                            err = 0U;
+                            uint32_t xb0 = read_u32_le(&p_vm->imageBuf[pc + 12U]);
+                            uint32_t yb0 = read_u32_le(&p_vm->imageBuf[pc + 16U]);
+                            float x0 = 0.0f, y0 = 0.0f;
+                            memcpy(&x0, &xb0, 4);
+                            memcpy(&y0, &yb0, 4);
+                            if (xVal <= x0 || count == 1U) {
+                                yOut = y0;
+                            } else {
+                                bool foundSeg = false;
+                                for (uint16_t i = 0U; i + 1U < count; i++) {
+                                    uint32_t xa = read_u32_le(&p_vm->imageBuf[pc + 12U + i * 8U]);
+                                    uint32_t ya = read_u32_le(&p_vm->imageBuf[pc + 16U + i * 8U]);
+                                    uint32_t xb = read_u32_le(&p_vm->imageBuf[pc + 12U + (i + 1U) * 8U]);
+                                    uint32_t yb = read_u32_le(&p_vm->imageBuf[pc + 16U + (i + 1U) * 8U]);
+                                    float xA = 0.0f, yA = 0.0f, xB = 0.0f, yB = 0.0f;
+                                    memcpy(&xA, &xa, 4); memcpy(&yA, &ya, 4);
+                                    memcpy(&xB, &xb, 4); memcpy(&yB, &yb, 4);
+                                    if (xVal <= xB) {
+                                        float dx = xB - xA;
+                                        yOut = (fabsf(dx) < 1e-9f) ? yA : (yA + ((xVal - xA) / dx) * (yB - yA));
+                                        foundSeg = true;
+                                        break;
+                                    }
+                                }
+                                if (!foundSeg) {
+                                    uint32_t xl = read_u32_le(&p_vm->imageBuf[pc + 12U + (count - 1U) * 8U + 4U]);
+                                    memcpy(&yOut, &xl, 4);
+                                }
+                            }
+                        }
+                    }
+                    if ((uint8_t)(dst >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_FLOAT) {
+                        write_float(p_vm, dst, yOut);
+                    } else {
+                        write_int(p_vm, dst, (int32_t)lroundf(yOut));
+                    }
+                    if (errSlot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_bool(p_vm, errSlot, err);
+                    }
+                }
+                break;
+            }
+            case VM_OP_DEADBAND: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t dbSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    float inVal = read_float(p_vm, srcA);
+                    float db    = fabsf(read_float(p_vm, dbSlot));
+                    if (p_st->latchedBool == 0U) {
+                        p_st->accFloat    = inVal;
+                        p_st->latchedBool = 1U;
+                    } else if (enabled && fabsf(inVal - p_st->accFloat) > db) {
+                        p_st->accFloat = inVal;
+                    }
+                    write_float(p_vm, dst, p_st->accFloat);
+                }
+                break;
+            }
+            case VM_OP_SPLITRANGE: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t midSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t y2Slot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                if (enabled) {
+                    float inVal = read_float(p_vm, srcA);
+                    float mid   = read_float(p_vm, midSlot);
+                    if (mid < 0.0f) { mid = 0.0f; } else if (mid > 100.0f) { mid = 100.0f; }
+                    float y1 = 0.0f, y2 = 0.0f;
+                    if (inVal < mid && mid > 0.0f) {
+                        y1 = ((mid - inVal) / mid) * 100.0f;
+                        if (y1 > 100.0f) { y1 = 100.0f; }
+                    } else if (inVal > mid && mid < 100.0f) {
+                        y2 = ((inVal - mid) / (100.0f - mid)) * 100.0f;
+                        if (y2 > 100.0f) { y2 = 100.0f; }
+                    }
+                    write_float(p_vm, dst, y1);
+                    if (y2Slot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_float(p_vm, y2Slot, y2);
+                    }
+                } else {
+                    write_float(p_vm, dst, 0.0f);
+                    if (y2Slot != VM_SLOT_ALWAYS_ENABLED) {
+                        write_float(p_vm, y2Slot, 0.0f);
+                    }
+                }
+                break;
+            }
+            case VM_OP_PWM_SSR: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t prdSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t minOn    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t minOff   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    if (!enabled) {
+                        p_st->timer_ms = 0U;
+                        p_st->latchedBool = 0U;
+                        write_bool(p_vm, dst, 0U);
+                    } else {
+                        int32_t prdMs = read_int(p_vm, prdSlot);
+                        if (prdMs < 100) { prdMs = 100; }
+                        float duty = read_float(p_vm, srcA);
+                        if (duty < 0.0f) { duty = 0.0f; } else if (duty > 100.0f) { duty = 100.0f; }
+                        uint32_t onMs = (uint32_t)lroundf((duty / 100.0f) * (float)prdMs);
+                        if (onMs > 0U && onMs < (uint32_t)minOn) { onMs = (duty >= 50.0f) ? (uint32_t)minOn : 0U; }
+                        if ((uint32_t)prdMs - onMs > 0U && ((uint32_t)prdMs - onMs) < (uint32_t)minOff) {
+                            onMs = (uint32_t)prdMs;
+                        }
+                        uint32_t pos = (p_st->timer_ms + dt_ms) % (uint32_t)prdMs;
+                        p_st->timer_ms = pos;
+                        uint8_t qOut = (pos < onMs) ? 1U : 0U;
+                        write_bool(p_vm, dst, qOut);
+                    }
+                }
+                break;
+            }
+            case VM_OP_TOTALIZER: {
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t rstSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    uint8_t rst = (rstSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rstSlot) != 0U) ? 1U : 0U;
+                    if (rst != 0U) {
+                        p_st->accFloat = 0.0f;
+                    } else if (enabled) {
+                        float flow = read_float(p_vm, srcA);
+                        float div  = (flags == 2U) ? 3600.0f : ((flags == 1U) ? 60.0f : 1.0f);
+                        p_st->accFloat += flow * ((float)dt_ms * 0.001f / div);
+                    }
+                    write_float(p_vm, dst, p_st->accFloat);
+                }
+                break;
+            }
+            case VM_OP_SCAN_INFO: {
+                nextPc = pc + 20U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t tckSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t ethSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t stnSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t estSlot = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t upSlot  = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                write_int(p_vm, dst, (int32_t)p_vm->scanCount);
+                if (srcA != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, srcA, (p_vm->scanCount <= 1U) ? 1U : 0U); }
+                if (tckSlot != VM_SLOT_ALWAYS_ENABLED) { write_int(p_vm, tckSlot, (int32_t)dt_ms); }
+                if (estSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, estSlot, p_vm->estopActive ? 1U : 0U); }
+                uint8_t ethUp = 0U, stnId = 1U;
+                uint32_t upMs = 0U;
+                if (p_vm->hal.get_sys_info != NULL) {
+                    p_vm->hal.get_sys_info(&ethUp, &stnId, &upMs);
+                }
+                if (ethSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, ethSlot, ethUp); }
+                if (stnSlot != VM_SLOT_ALWAYS_ENABLED) { write_int(p_vm, stnSlot, (int32_t)stnId); }
+                if (upSlot != VM_SLOT_ALWAYS_ENABLED)  { write_int(p_vm, upSlot, (int32_t)(upMs / 1000U)); }
+                break;
+            }
+            case VM_OP_SET_INFO: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t rtcSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t stnSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t errSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint8_t dn = 0U, err = 0U;
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    uint8_t trg = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    if (trg != 0U && p_st->prevBool == 0U) {
+                        if (rtcSlot != VM_SLOT_ALWAYS_ENABLED) {
+                            int64_t rSec = read_long(p_vm, rtcSlot);
+                            if (rSec > 0 && p_vm->hal.rtc_set_unix_sec != NULL) {
+                                if (!p_vm->hal.rtc_set_unix_sec(rSec)) { err = 1U; }
+                            }
+                        }
+                        if (stnSlot != VM_SLOT_ALWAYS_ENABLED) {
+                            int32_t sId = read_int(p_vm, stnSlot);
+                            if (sId >= 1 && sId <= 247 && p_vm->hal.set_station_id != NULL) {
+                                if (!p_vm->hal.set_station_id((uint8_t)sId)) { err = 1U; }
+                            }
+                        }
+                        dn = (err == 0U) ? 1U : 0U;
+                    }
+                    p_st->prevBool = trg;
+                }
+                write_bool(p_vm, dst, dn);
+                if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, err); }
                 break;
             }
             case VM_OP_IO_READ: {
@@ -2076,13 +2582,30 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     if (enabled && p_vm->hal.comm_exec != NULL) {
                         uint64_t txPacked = ((uint64_t)regAddr << 32U);
                         if (isWrite) {
-                            txPacked |= (uint64_t)(uint32_t)read_int(p_vm, valOrOkSlot);
+                            if ((uint8_t)(valOrOkSlot >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_FLOAT) {
+                                float fv = read_float(p_vm, valOrOkSlot);
+                                uint32_t fb = 0U;
+                                memcpy(&fb, &fv, 4U);
+                                txPacked |= (uint64_t)fb;
+                            } else {
+                                txPacked |= (uint64_t)(uint32_t)read_int(p_vm, valOrOkSlot);
+                            }
                         }
                         int64_t rxVal = 0;
                         int32_t err   = -1;
                         p_vm->hal.comm_exec(VM_COMM_MODBUS_RTU, srcA, (int64_t)txPacked, &rxVal, &err);
                         if (!isWrite) {
-                            write_int(p_vm, dst, (int32_t)rxVal);
+                            uint8_t dt = (uint8_t)(dst >> VM_SLOT_TYPE_SHIFT);
+                            if (dt == VM_TYPE_FLOAT) {
+                                uint32_t fb = (uint32_t)(uint64_t)rxVal;
+                                float fv = 0.0f;
+                                memcpy(&fv, &fb, 4U);
+                                write_float(p_vm, dst, fv);
+                            } else if (dt == VM_TYPE_LONG) {
+                                write_long(p_vm, dst, rxVal);
+                            } else {
+                                write_int(p_vm, dst, (int32_t)rxVal);
+                            }
                             if (valOrOkSlot != VM_SLOT_ALWAYS_ENABLED) {
                                 write_bool(p_vm, valOrOkSlot, (err == 0) ? 1U : 0U);
                             }

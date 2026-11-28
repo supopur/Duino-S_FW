@@ -1674,41 +1674,62 @@ static void modbus_rtu_master_step(void)
         uint8_t  slaveId = (uint8_t)(p_slot->descId & 0xFFU);
         uint8_t  regType = (uint8_t)((p_slot->descId >> 8U) & 0x03U);
         bool     isWrite = ((p_slot->descId >> 10U) & 0x01U) != 0U;
+        bool     is32Bit = ((p_slot->descId >> 11U) & 0x01U) != 0U;
         uint16_t regAddr = p_slot->regAddr;
         int32_t  wrVal   = p_slot->wrVal;
 
-        uint8_t fc = 0x03U;
+        uint8_t  req[16];
+        uint16_t reqLen = 8U;
+        uint8_t  fc = 0x03U;
         uint16_t pduVal = 1U;
-        if (isWrite) {
-            if (regType == 0U) {
-                fc = 0x05U;
-                pduVal = (wrVal != 0) ? 0xFF00U : 0x0000U;
-            } else {
-                fc = 0x06U;
-                pduVal = (uint16_t)wrVal;
-            }
+        if (isWrite && regType != 0U && is32Bit) {
+            fc = 0x10U;
+            req[0] = slaveId;
+            req[1] = fc;
+            req[2] = (uint8_t)(regAddr >> 8U);
+            req[3] = (uint8_t)(regAddr & 0xFFU);
+            req[4] = 0x00U;
+            req[5] = 0x02U;
+            req[6] = 0x04U;
+            uint32_t u32 = (uint32_t)wrVal;
+            req[7]  = (uint8_t)((u32 >> 24U) & 0xFFU);
+            req[8]  = (uint8_t)((u32 >> 16U) & 0xFFU);
+            req[9]  = (uint8_t)((u32 >> 8U) & 0xFFU);
+            req[10] = (uint8_t)(u32 & 0xFFU);
+            uint16_t crc = modbus_crc16(req, 11U);
+            req[11] = (uint8_t)(crc & 0xFFU);
+            req[12] = (uint8_t)(crc >> 8U);
+            reqLen = 13U;
         } else {
-            switch (regType) {
-                case 0U: fc = 0x01U; break;
-                case 1U: fc = 0x02U; break;
-                case 2U: fc = 0x03U; break;
-                default: fc = 0x04U; break;
+            if (isWrite) {
+                if (regType == 0U) {
+                    fc = 0x05U;
+                    pduVal = (wrVal != 0) ? 0xFF00U : 0x0000U;
+                } else {
+                    fc = 0x06U;
+                    pduVal = (uint16_t)wrVal;
+                }
+            } else {
+                switch (regType) {
+                    case 0U: fc = 0x01U; pduVal = 1U; break;
+                    case 1U: fc = 0x02U; pduVal = 1U; break;
+                    case 2U: fc = 0x03U; pduVal = is32Bit ? 2U : 1U; break;
+                    default: fc = 0x04U; pduVal = is32Bit ? 2U : 1U; break;
+                }
             }
+            req[0] = slaveId;
+            req[1] = fc;
+            req[2] = (uint8_t)(regAddr >> 8U);
+            req[3] = (uint8_t)(regAddr & 0xFFU);
+            req[4] = (uint8_t)(pduVal >> 8U);
+            req[5] = (uint8_t)(pduVal & 0xFFU);
+            uint16_t crc = modbus_crc16(req, 6U);
+            req[6] = (uint8_t)(crc & 0xFFU);
+            req[7] = (uint8_t)(crc >> 8U);
         }
 
-        uint8_t req[8];
-        req[0] = slaveId;
-        req[1] = fc;
-        req[2] = (uint8_t)(regAddr >> 8U);
-        req[3] = (uint8_t)(regAddr & 0xFFU);
-        req[4] = (uint8_t)(pduVal >> 8U);
-        req[5] = (uint8_t)(pduVal & 0xFFU);
-        uint16_t crc = modbus_crc16(req, 6U);
-        req[6] = (uint8_t)(crc & 0xFFU);
-        req[7] = (uint8_t)(crc >> 8U);
-
         g_plc_hal_rs485RxTail = rs485_rx_head();
-        if (!rs485_tx_send(req, 8U)) {
+        if (!rs485_tx_send(req, reqLen)) {
             p_slot->err = -1;
             p_slot->ret = -1;
             p_slot->pending = false;
@@ -1719,7 +1740,7 @@ static void modbus_rtu_master_step(void)
         g_mbMasterCurSlave    = slaveId;
         g_mbMasterCurFc       = fc;
         g_mbMasterCurIsWrite  = isWrite;
-        g_mbMasterExpectedLen = isWrite ? 8U : ((fc == 0x01U || fc == 0x02U) ? 6U : 7U);
+        g_mbMasterExpectedLen = isWrite ? 8U : ((fc == 0x01U || fc == 0x02U) ? 6U : (is32Bit ? 9U : 7U));
         g_mbMasterRxCount     = 0U;
         g_mbMasterStartMs     = HAL_GetTick();
         g_mbMasterState       = MB_MASTER_WAIT_RX;
@@ -1760,6 +1781,12 @@ static void modbus_rtu_master_step(void)
             if (!g_mbMasterCurIsWrite) {
                 if (g_mbMasterCurFc == 0x01U || g_mbMasterCurFc == 0x02U) {
                     p_slot->rxVal = (int64_t)(g_mbMasterRxBuf[3] & 0x01U);
+                } else if (g_mbMasterExpectedLen == 9U) {
+                    uint32_t raw32 = ((uint32_t)g_mbMasterRxBuf[3] << 24U) |
+                                     ((uint32_t)g_mbMasterRxBuf[4] << 16U) |
+                                     ((uint32_t)g_mbMasterRxBuf[5] << 8U) |
+                                     (uint32_t)g_mbMasterRxBuf[6];
+                    p_slot->rxVal = (int64_t)(int32_t)raw32;
                 } else {
                     int16_t regSigned = (int16_t)(((uint16_t)g_mbMasterRxBuf[3] << 8U) | g_mbMasterRxBuf[4]);
                     p_slot->rxVal = (int64_t)regSigned;
@@ -2677,6 +2704,26 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     }
 }
 
+static bool hal_get_sys_info(uint8_t *p_ethUp, uint8_t *p_stationId, uint32_t *p_uptimeMs)
+{
+    if (p_ethUp != NULL)     { *p_ethUp     = PLC_HAL_IsEthMode() ? 1U : 0U; }
+    if (p_stationId != NULL) { *p_stationId = g_plc_hal_unitConfig.stationId; }
+    if (p_uptimeMs != NULL)  { *p_uptimeMs  = HAL_GetTick(); }
+    return true;
+}
+
+static bool hal_set_station_id(uint8_t stationId)
+{
+    if (stationId < 1U || stationId > 247U) {
+        return false;
+    }
+    g_plc_hal_unitConfig.stationId      = stationId;
+    g_plc_hal_prot.unitConfig.stationId = stationId;
+    g_plc_hal_rs485Prot.unitConfig.stationId = stationId;
+    hal_unit_config_saved(&g_plc_hal_unitConfig, g_plc_hal_password);
+    return true;
+}
+
 bool PLC_HAL_Init(void)
 {
     memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
@@ -2698,7 +2745,10 @@ bool PLC_HAL_Init(void)
         .comm_exec        = hal_comm_exec,
         .int_capture_poll = hal_int_capture_poll,
         .stepper_update   = hal_stepper_update,
-        .encoder_poll     = hal_encoder_poll
+        .encoder_poll     = hal_encoder_poll,
+        .get_sys_info     = hal_get_sys_info,
+        .rtc_set_unix_sec = hal_rtc_set_unix_sec,
+        .set_station_id   = hal_set_station_id
     };
 
     if (VM_Init(&g_plc_hal_vm, &vtable) != VM_OK) {
