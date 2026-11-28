@@ -1797,6 +1797,177 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 }
                 break;
             }
+            case VM_OP_STEPPER_COIL: {
+                nextPc = pc + 36U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t runSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t tgtSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t spdSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t accSlot = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t dirSlot = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t hldSlot = read_u16_le(&p_vm->imageBuf[pc + 18U]);
+                uint16_t rstSlot = read_u16_le(&p_vm->imageBuf[pc + 20U]);
+                uint16_t bsySlot = read_u16_le(&p_vm->imageBuf[pc + 22U]);
+                uint16_t dnSlot  = read_u16_le(&p_vm->imageBuf[pc + 24U]);
+                uint16_t errSlot = read_u16_le(&p_vm->imageBuf[pc + 26U]);
+                const uint8_t *p_pins = &p_vm->imageBuf[pc + 28U];
+                if (p_vm->hal.stepper_update != NULL) {
+                    int64_t pos = 0;
+                    uint8_t bsy = 0U, dn = 0U, err = 0U;
+                    uint8_t subMode  = (uint8_t)(flags & 0x0FU);
+                    uint8_t ctrlMode = (uint8_t)((flags >> 4U) & 0x03U);
+                    p_vm->hal.stepper_update((uint8_t)srcA, 0U, subMode, ctrlMode,
+                                             enabled ? 1U : 0U, read_bool(p_vm, runSlot),
+                                             read_bool(p_vm, dirSlot), read_bool(p_vm, hldSlot),
+                                             read_bool(p_vm, rstSlot), read_long(p_vm, tgtSlot),
+                                             read_float(p_vm, spdSlot), read_float(p_vm, accSlot),
+                                             p_pins, &pos, &bsy, &dn, &err);
+                    write_long(p_vm, dst, pos);
+                    if (bsySlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, bsySlot, bsy); }
+                    if (dnSlot  != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, dnSlot, dn); }
+                    if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, err); }
+                }
+                break;
+            }
+            case VM_OP_STEPPER_SD: {
+                nextPc = pc + 32U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t runSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t tgtSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t spdSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t accSlot = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t dirSlot = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t rstSlot = read_u16_le(&p_vm->imageBuf[pc + 18U]);
+                uint16_t bsySlot = read_u16_le(&p_vm->imageBuf[pc + 20U]);
+                uint16_t dnSlot  = read_u16_le(&p_vm->imageBuf[pc + 22U]);
+                uint16_t errSlot = read_u16_le(&p_vm->imageBuf[pc + 24U]);
+                uint8_t pins5[5] = { p_vm->imageBuf[pc + 26U], p_vm->imageBuf[pc + 27U], p_vm->imageBuf[pc + 28U], 0xFFU, 0xFFU };
+                if (p_vm->hal.stepper_update != NULL) {
+                    int64_t pos = 0;
+                    uint8_t bsy = 0U, dn = 0U, err = 0U;
+                    uint8_t ctrlMode = (uint8_t)(flags & 0x03U);
+                    uint8_t enActiveLow = (uint8_t)((flags >> 2U) & 0x01U);
+                    p_vm->hal.stepper_update((uint8_t)srcA, 1U, enActiveLow, ctrlMode,
+                                             enabled ? 1U : 0U, read_bool(p_vm, runSlot),
+                                             read_bool(p_vm, dirSlot), 0U,
+                                             read_bool(p_vm, rstSlot), read_long(p_vm, tgtSlot),
+                                             read_float(p_vm, spdSlot), read_float(p_vm, accSlot),
+                                             pins5, &pos, &bsy, &dn, &err);
+                    write_long(p_vm, dst, pos);
+                    if (bsySlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, bsySlot, bsy); }
+                    if (dnSlot  != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, dnSlot, dn); }
+                    if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, err); }
+                }
+                break;
+            }
+            case VM_OP_SERVO_PWM: {
+                nextPc = pc + 32U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t posSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t spdSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t actSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t freqHz   = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t minUs    = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t maxUs    = read_u16_le(&p_vm->imageBuf[pc + 18U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 20U]);
+                uint32_t minBits  = read_u32_le(&p_vm->imageBuf[pc + 24U]);
+                uint32_t maxBits  = read_u32_le(&p_vm->imageBuf[pc + 28U]);
+                float minVal = 0.0f, maxVal = 180.0f;
+                memcpy(&minVal, &minBits, sizeof(minVal));
+                memcpy(&maxVal, &maxBits, sizeof(maxVal));
+                if (stateIdx < VM_MAX_STATE_SLOTS && p_vm->hal.pwm_set != NULL) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    if (!enabled) {
+                        uint8_t act = p_vm->hal.pwm_set(srcA, VM_PWM_FLAG_DIRECT_DIO, (float)freqHz, 0.0f, 0U);
+                        if (actSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, actSlot, act); }
+                    } else {
+                        float target = read_float(p_vm, posSlot);
+                        float speed  = read_float(p_vm, spdSlot);
+                        float loV = (minVal < maxVal) ? minVal : maxVal;
+                        float hiV = (minVal > maxVal) ? minVal : maxVal;
+                        if (isnan(target) || isinf(target)) { target = loV; }
+                        if (target < loV) { target = loV; }
+                        if (target > hiV) { target = hiV; }
+                        if (p_st->prevBool == 0U || speed <= 0.0f) {
+                            p_st->accFloat = target;
+                            p_st->prevBool = 1U;
+                        } else {
+                            float maxStep = speed * ((dt_us > 0U) ? ((float)dt_us / 1000000.0f) : 0.005f);
+                            float diff = target - p_st->accFloat;
+                            if (fabsf(diff) <= maxStep) { p_st->accFloat = target; }
+                            else { p_st->accFloat += (diff > 0.0f) ? maxStep : -maxStep; }
+                        }
+                        float span = maxVal - minVal;
+                        float norm = (fabsf(span) > 1e-6f) ? ((p_st->accFloat - minVal) / span) : 0.5f;
+                        if (norm < 0.0f) { norm = 0.0f; } else if (norm > 1.0f) { norm = 1.0f; }
+                        float pulseUs = (float)minUs + norm * (float)((int32_t)maxUs - (int32_t)minUs);
+                        float periodUs = (freqHz > 0U) ? (1000000.0f / (float)freqHz) : 20000.0f;
+                        float dutyPct = (pulseUs / periodUs) * 100.0f;
+                        uint8_t act = p_vm->hal.pwm_set(srcA, VM_PWM_FLAG_DIRECT_DIO, (float)freqHz, dutyPct, 1U);
+                        write_float(p_vm, dst, p_st->accFloat);
+                        if (actSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, actSlot, act); }
+                    }
+                }
+                break;
+            }
+            case VM_OP_ENCODER: {
+                nextPc = pc + 20U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t rstSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t velSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t pinA    = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t pinB    = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                if (enabled && p_vm->hal.encoder_poll != NULL) {
+                    int64_t cnt = 0;
+                    int32_t vel = 0;
+                    uint8_t rst = (rstSlot != VM_SLOT_ALWAYS_ENABLED) ? read_bool(p_vm, rstSlot) : 0U;
+                    p_vm->hal.encoder_poll((uint8_t)srcA, flags, pinA, pinB, rst, &cnt, &vel);
+                    write_long(p_vm, dst, cnt);
+                    if (velSlot != VM_SLOT_ALWAYS_ENABLED) { write_int(p_vm, velSlot, vel); }
+                }
+                break;
+            }
+            case VM_OP_TACHOMETER: {
+                nextPc = pc + 24U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t rstSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t hzSlot     = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t cntSlot    = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint16_t stateIdx   = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t ppr        = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t timeoutMs  = read_u16_le(&p_vm->imageBuf[pc + 18U]);
+                uint16_t minPulseUs = read_u16_le(&p_vm->imageBuf[pc + 20U]);
+                if (enabled && stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    if (rstSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rstSlot) != 0U) {
+                        p_st->accFloat = 0.0f;
+                        p_st->auxFloat = 0.0f;
+                        p_st->timer_ms = 0U;
+                    }
+                    uint32_t edges = 0U, periodUs = 0U;
+                    uint8_t edgeMode = (uint8_t)(flags & 0x01U);
+                    if (p_vm->hal.int_capture_poll != NULL &&
+                        p_vm->hal.int_capture_poll(srcA, 3U /*PERIOD_US*/, edgeMode, minPulseUs,
+                                                   &edges, &periodUs, NULL, NULL)) {
+                        p_st->accFloat += (float)edges;
+                        if (edges > 0U && periodUs > 0U) {
+                            p_st->auxFloat = 1000000.0f / (float)periodUs;
+                            p_st->timer_ms = 0U;
+                        } else {
+                            p_st->timer_ms += dt_ms;
+                            if (timeoutMs > 0U && p_st->timer_ms >= (uint32_t)timeoutMs) {
+                                p_st->auxFloat = 0.0f;
+                            }
+                        }
+                    }
+                    float hz  = p_st->auxFloat;
+                    float rpm = (ppr > 0U) ? ((hz * 60.0f) / (float)ppr) : 0.0f;
+                    write_float(p_vm, dst, rpm);
+                    if (hzSlot  != VM_SLOT_ALWAYS_ENABLED) { write_float(p_vm, hzSlot, hz); }
+                    if (cntSlot != VM_SLOT_ALWAYS_ENABLED) { write_long(p_vm, cntSlot, (int64_t)p_st->accFloat); }
+                }
+                break;
+            }
             case VM_OP_COMM_EXEC: {
                 if (flags == VM_COMM_TMP75) {
                     nextPc = pc + 12U;

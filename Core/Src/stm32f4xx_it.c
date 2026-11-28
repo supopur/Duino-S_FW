@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "hw_tim7.h"
+#include "plc_hal.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -278,6 +279,14 @@ void I2C1_ER_IRQHandler(void)
 void TIM7_IRQHandler(void)
 {
   HW_TIM7_OnIrq();
+}
+
+void TIM5_IRQHandler(void)
+{
+  if ((TIM5->SR & TIM_SR_UIF) != 0U) {
+    TIM5->SR = 0U;
+    PLC_HAL_MotionTimerIsr();
+  }
 }
 
 void EXTI0_IRQHandler(void)     { HAL_GPIO_EXTI_IRQHandler(GPIO_PIN_0); }

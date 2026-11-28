@@ -23,6 +23,8 @@ extern "C" {
 #define VM_MAX_FLOAT_SLOTS       1024U
 #define VM_MAX_STATE_SLOTS       512U
 #define VM_MAX_PID_INSTANCES     16U
+#define VM_MAX_STEPPER_AXES      4U
+#define VM_MAX_SERVO_INSTANCES   10U
 #define VM_MAX_INT_CHANNELS      16U
 #define VM_MAX_MOVAVG_INSTANCES  8U
 #define VM_MOVAVG_MAX_WIN        64U
@@ -127,7 +129,12 @@ typedef enum {
     VM_OP_IO_READ     = 0x70,
     VM_OP_IO_WRITE    = 0x71,
     VM_OP_IO_PWM      = 0x72,
-    VM_OP_COMM_EXEC   = 0x75
+    VM_OP_COMM_EXEC   = 0x75,
+    VM_OP_STEPPER_COIL = 0x76,
+    VM_OP_STEPPER_SD   = 0x77,
+    VM_OP_SERVO_PWM    = 0x78,
+    VM_OP_ENCODER      = 0x79,
+    VM_OP_TACHOMETER   = 0x7A
 } VmOpcode_t;
 
 typedef enum {
@@ -175,6 +182,13 @@ typedef struct {
     int32_t  (*comm_exec)(uint8_t busType, uint16_t descId, int64_t txVal, int64_t *p_rxVal, int32_t *p_err);
     bool     (*int_capture_poll)(uint16_t dioNum, uint8_t capMode, uint8_t edgeMode, uint16_t minPulseUs,
                                  uint32_t *p_edgeCount, uint32_t *p_lastValUs, uint8_t *p_gpioState, uint8_t *p_overflow);
+    bool     (*stepper_update)(uint8_t axisIdx, uint8_t kind, uint8_t subMode, uint8_t ctrlMode,
+                               uint8_t enabled, uint8_t run, uint8_t dir, uint8_t hold, uint8_t rst,
+                               int64_t target, float speedHz, float accelHz2,
+                               const uint8_t *p_pins5,
+                               int64_t *p_pos, uint8_t *p_busy, uint8_t *p_done, uint8_t *p_err);
+    bool     (*encoder_poll)(uint8_t encIdx, uint8_t mode, uint16_t pinA, uint16_t pinB,
+                             uint8_t rst, int64_t *p_cnt, int32_t *p_vel);
 } VmHalVtable_t;
 
 typedef struct {

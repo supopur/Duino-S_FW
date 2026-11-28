@@ -33,6 +33,9 @@ void PLC_HAL_SyncCommModeFromEeprom(void);
 // 1ms tick hook for software time-proportioning PWM (SOFTPWM) channels.
 void PLC_HAL_SoftPwmTick1ms(void);
 
+// 20 kHz hardware timer ISR hook (TIM5) for StepperCoil / StepperStepDir axes.
+void PLC_HAL_MotionTimerIsr(void);
+
 // Load persisted unit/network configuration from EEPROM (call before MX_LWIP_Init).
 void PLC_HAL_LoadUnitConfig(void);
 

@@ -48,7 +48,8 @@ typedef enum {
     DIO_MODE_PWM_ALT      = 4,
     DIO_MODE_SOFTPWM      = 5,
     DIO_MODE_PERIPH       = 6,
-    DIO_MODE_EXTI         = 7
+    DIO_MODE_EXTI         = 7,
+    DIO_MODE_ENCODER_AF   = 8
 } PlcDioMode_t;
 
 typedef struct {
@@ -258,6 +259,466 @@ typedef struct {
 
 #define PLC_EXTI_STORM_LIMIT_PER_SCAN 500U
 static PlcExtiLine_t g_plc_hal_exti[16];
+
+#define PLC_MOTION_ISR_HZ 20000U
+
+typedef struct {
+    volatile uint8_t  configured;
+    volatile uint8_t  kind;         /* 0 = Coil, 1 = Step/Dir */
+    volatile uint8_t  subMode;      /* Coil: bits0..1=seq(0=Full,1=Wave,2=Half), bits2..3=coilCount(3/4/5) | SD: enActiveLow */
+    volatile uint8_t  ctrlMode;     /* 0 = Rel, 1 = Abs, 2 = Vel */
+    volatile uint8_t  enabled;
+    volatile uint8_t  busy;
+    volatile uint8_t  done;
+    volatile uint8_t  err;
+    volatile uint8_t  prevRun;
+    volatile uint8_t  holdTorque;
+    volatile uint8_t  pins[5];
+    volatile int64_t  pos;
+    volatile int64_t  targetSteps;  /* Abs target or Rel remaining steps */
+    volatile int32_t  relSign;
+    volatile float    curSpeedHz;
+    volatile float    targetSpeedHz;
+    volatile float    accelHz2;
+    volatile uint32_t phaseAcc;     /* 32-bit DDS phase accumulator */
+    volatile uint8_t  coilPhase;
+    volatile uint8_t  stepPinState;
+} PlcStepperAxis_t;
+
+typedef struct {
+    volatile uint8_t  configured;
+    volatile uint8_t  hwMode;       /* 0 = HW Timer (TIM3/TIM4), 1 = SW EXTI */
+    volatile uint16_t pinA;
+    volatile uint16_t pinB;
+    volatile int64_t  count;
+    volatile int64_t  prevCount;
+    volatile uint32_t lastPollMs;
+    volatile uint16_t lastHwCnt;
+    volatile uint8_t  prevAB;
+} PlcEncoderInst_t;
+
+static PlcStepperAxis_t g_plc_hal_steppers[VM_MAX_STEPPER_AXES];
+static PlcEncoderInst_t g_plc_hal_encoders[4];
+static bool             g_plc_hal_tim5Running = false;
+
+static const uint8_t kCoilFull4[4] = { 0x03U, 0x06U, 0x0CU, 0x09U };
+static const uint8_t kCoilWave4[4] = { 0x01U, 0x02U, 0x04U, 0x08U };
+static const uint8_t kCoilHalf4[8] = { 0x01U, 0x03U, 0x02U, 0x06U, 0x04U, 0x0CU, 0x08U, 0x09U };
+static const uint8_t kCoilFull3[3] = { 0x03U, 0x06U, 0x05U };
+static const uint8_t kCoilWave3[3] = { 0x01U, 0x02U, 0x04U };
+static const uint8_t kCoilHalf3[6] = { 0x01U, 0x03U, 0x02U, 0x06U, 0x04U, 0x05U };
+static const uint8_t kCoilWave5[5] = { 0x01U, 0x02U, 0x04U, 0x08U, 0x10U };
+static const uint8_t kCoilFull5[5] = { 0x03U, 0x06U, 0x0CU, 0x18U, 0x11U };
+static const uint8_t kCoilHalf5[10]= { 0x01U, 0x03U, 0x02U, 0x06U, 0x04U, 0x0CU, 0x08U, 0x18U, 0x10U, 0x11U };
+
+static inline void fast_dio_write(uint8_t dioNum, uint8_t val)
+{
+    if (dioNum < PLC_DIO_MAX_INDEX && kDioMap[dioNum].p_port != NULL) {
+        kDioMap[dioNum].p_port->BSRR = (val != 0U)
+                ? (uint32_t)kDioMap[dioNum].pin
+                : ((uint32_t)kDioMap[dioNum].pin << 16U);
+    }
+}
+
+static void apply_coil_pattern(const PlcStepperAxis_t *ax, uint8_t mask)
+{
+    uint8_t count = (uint8_t)((ax->subMode >> 2U) & 0x07U);
+    if (count < 3U || count > 5U) { count = 4U; }
+    for (uint8_t i = 0U; i < count; i++) {
+        fast_dio_write(ax->pins[i], (mask >> i) & 0x01U);
+    }
+}
+
+static uint8_t coil_pattern_for_phase(uint8_t subMode, uint8_t phase, uint8_t *p_period)
+{
+    uint8_t seq   = (uint8_t)(subMode & 0x03U); /* 0=Full, 1=Wave, 2=Half */
+    uint8_t count = (uint8_t)((subMode >> 2U) & 0x07U);
+    if (count == 3U) {
+        if (seq == 2U) { *p_period = 6U; return kCoilHalf3[phase % 6U]; }
+        if (seq == 1U) { *p_period = 3U; return kCoilWave3[phase % 3U]; }
+        *p_period = 3U; return kCoilFull3[phase % 3U];
+    } else if (count == 5U) {
+        if (seq == 2U) { *p_period = 10U; return kCoilHalf5[phase % 10U]; }
+        if (seq == 1U) { *p_period = 5U; return kCoilWave5[phase % 5U]; }
+        *p_period = 5U; return kCoilFull5[phase % 5U];
+    } else {
+        if (seq == 2U) { *p_period = 8U; return kCoilHalf4[phase % 8U]; }
+        if (seq == 1U) { *p_period = 4U; return kCoilWave4[phase % 4U]; }
+        *p_period = 4U; return kCoilFull4[phase % 4U];
+    }
+}
+
+static void motion_timer_set_running(bool run)
+{
+    if (run && !g_plc_hal_tim5Running) {
+        RCC_ClkInitTypeDef clk = {0};
+        uint32_t lat = 0U;
+        HAL_RCC_GetClockConfig(&clk, &lat);
+        uint32_t pclk1 = HAL_RCC_GetPCLK1Freq();
+        uint32_t tim5Clk = (clk.APB1CLKDivider == RCC_HCLK_DIV1) ? pclk1 : (2U * pclk1);
+
+        __HAL_RCC_TIM5_CLK_ENABLE();
+        TIM5->CR1  = 0U;
+        TIM5->PSC  = 0U;
+        TIM5->ARR  = (tim5Clk / PLC_MOTION_ISR_HZ) - 1U;
+        TIM5->EGR  = TIM_EGR_UG;
+        TIM5->SR   = 0U;
+        TIM5->DIER = TIM_DIER_UIE;
+        HAL_NVIC_SetPriority(TIM5_IRQn, 2U, 0U);
+        HAL_NVIC_EnableIRQ(TIM5_IRQn);
+        TIM5->CR1  = TIM_CR1_CEN;
+        g_plc_hal_tim5Running = true;
+    } else if (!run && g_plc_hal_tim5Running) {
+        TIM5->CR1  &= ~TIM_CR1_CEN;
+        TIM5->DIER &= ~TIM_DIER_UIE;
+        TIM5->SR    = 0U;
+        HAL_NVIC_DisableIRQ(TIM5_IRQn);
+        g_plc_hal_tim5Running = false;
+    }
+}
+
+static void stop_all_motion_axes(void)
+{
+    motion_timer_set_running(false);
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
+        if (ax->configured != 0U) {
+            ax->busy       = 0U;
+            ax->curSpeedHz = 0.0f;
+            if (ax->kind == 0U) {
+                apply_coil_pattern(ax, 0U);
+            } else {
+                fast_dio_write(ax->pins[0], 0U);
+                if (ax->pins[2] < PLC_DIO_MAX_INDEX) {
+                    uint8_t enOff = ((ax->subMode & 0x01U) != 0U) ? 1U : 0U;
+                    fast_dio_write(ax->pins[2], enOff);
+                }
+            }
+        }
+    }
+    memset(g_plc_hal_steppers, 0, sizeof(g_plc_hal_steppers));
+    memset(g_plc_hal_encoders, 0, sizeof(g_plc_hal_encoders));
+}
+
+void PLC_HAL_MotionTimerIsr(void)
+{
+    const float dt = 1.0f / (float)PLC_MOTION_ISR_HZ;
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
+        if (ax->configured == 0U || ax->enabled == 0U || ax->busy == 0U) {
+            continue;
+        }
+
+        if (ax->kind == 1U && ax->stepPinState != 0U) {
+            fast_dio_write(ax->pins[0], 0U);
+            ax->stepPinState = 0U;
+        }
+
+        int32_t stepDir = 1;
+        if (ax->ctrlMode == 1U) {
+            int64_t rem = ax->targetSteps - ax->pos;
+            if (rem == 0) {
+                ax->busy = 0U;
+                ax->done = 1U;
+                ax->curSpeedHz = 0.0f;
+                if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+                continue;
+            }
+            stepDir = (rem > 0) ? 1 : -1;
+        } else if (ax->ctrlMode == 0U) {
+            if (ax->targetSteps <= 0) {
+                ax->busy = 0U;
+                ax->done = 1U;
+                ax->curSpeedHz = 0.0f;
+                if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+                continue;
+            }
+            stepDir = (ax->relSign >= 0) ? 1 : -1;
+        } else {
+            stepDir = (ax->relSign >= 0) ? 1 : -1;
+        }
+
+        float tgtSpd = ax->targetSpeedHz;
+        if (tgtSpd > 10000.0f) { tgtSpd = 10000.0f; }
+        if (ax->accelHz2 <= 0.0f) {
+            ax->curSpeedHz = tgtSpd;
+        } else {
+            float dv = ax->accelHz2 * dt;
+            if (ax->curSpeedHz < tgtSpd) {
+                ax->curSpeedHz += dv;
+                if (ax->curSpeedHz > tgtSpd) { ax->curSpeedHz = tgtSpd; }
+            } else if (ax->curSpeedHz > tgtSpd) {
+                ax->curSpeedHz -= dv;
+                if (ax->curSpeedHz < tgtSpd) { ax->curSpeedHz = tgtSpd; }
+            }
+        }
+        if (ax->curSpeedHz <= 0.01f) {
+            continue;
+        }
+
+        uint32_t inc = (uint32_t)((ax->curSpeedHz / (float)PLC_MOTION_ISR_HZ) * 4294967296.0);
+        uint32_t prevAcc = ax->phaseAcc;
+        ax->phaseAcc = prevAcc + inc;
+        if (ax->phaseAcc < prevAcc) {
+            /* Step pulse! */
+            if (ax->kind == 0U) {
+                uint8_t period = 4U;
+                coil_pattern_for_phase(ax->subMode, ax->coilPhase, &period);
+                if (stepDir > 0) {
+                    ax->coilPhase = (uint8_t)((ax->coilPhase + 1U) % period);
+                } else {
+                    ax->coilPhase = (uint8_t)((ax->coilPhase + period - 1U) % period);
+                }
+                uint8_t pat = coil_pattern_for_phase(ax->subMode, ax->coilPhase, &period);
+                apply_coil_pattern(ax, pat);
+            } else {
+                fast_dio_write(ax->pins[1], (stepDir > 0) ? 1U : 0U);
+                fast_dio_write(ax->pins[0], 1U);
+                ax->stepPinState = 1U;
+            }
+            ax->pos += stepDir;
+            if (ax->ctrlMode == 0U && ax->targetSteps > 0) {
+                ax->targetSteps--;
+                if (ax->targetSteps == 0) {
+                    ax->busy = 0U;
+                    ax->done = 1U;
+                    ax->curSpeedHz = 0.0f;
+                    if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+                }
+            } else if (ax->ctrlMode == 1U && ax->pos == ax->targetSteps) {
+                ax->busy = 0U;
+                ax->done = 1U;
+                ax->curSpeedHz = 0.0f;
+                if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+            }
+        }
+    }
+}
+
+static bool hal_stepper_update(uint8_t axisIdx, uint8_t kind, uint8_t subMode, uint8_t ctrlMode,
+                               uint8_t enabled, uint8_t run, uint8_t dir, uint8_t hold, uint8_t rst,
+                               int64_t target, float speedHz, float accelHz2,
+                               const uint8_t *p_pins5,
+                               int64_t *p_pos, uint8_t *p_busy, uint8_t *p_done, uint8_t *p_err)
+{
+    if (axisIdx >= VM_MAX_STEPPER_AXES || p_pins5 == NULL) {
+        if (p_err != NULL) { *p_err = 1U; }
+        return false;
+    }
+    PlcStepperAxis_t *ax = &g_plc_hal_steppers[axisIdx];
+
+    if (ax->configured == 0U || ax->kind != kind || memcmp((const void *)ax->pins, p_pins5, 5U) != 0) {
+        uint8_t nPins = (kind == 0U) ? 5U : 3U;
+        for (uint8_t i = 0U; i < nPins; i++) {
+            if (p_pins5[i] < PLC_DIO_MAX_INDEX && kDioMap[p_pins5[i]].p_port != NULL) {
+                ensure_dio_mode(p_pins5[i], DIO_MODE_OUTPUT);
+                fast_dio_write(p_pins5[i], 0U);
+            }
+        }
+        __disable_irq();
+        memset(ax, 0, sizeof(*ax));
+        memcpy((void *)ax->pins, p_pins5, 5U);
+        ax->kind       = kind;
+        ax->subMode    = subMode;
+        ax->ctrlMode   = ctrlMode;
+        ax->configured = 1U;
+        __enable_irq();
+    }
+
+    if (rst != 0U) {
+        __disable_irq();
+        ax->pos = 0;
+        ax->done = 0U;
+        __enable_irq();
+    }
+
+    bool pinErr = false;
+    if (kind == 0U) {
+        uint8_t c = (uint8_t)((subMode >> 2U) & 0x07U);
+        if (c < 3U || c > 5U) { c = 4U; }
+        for (uint8_t i = 0U; i < c; i++) {
+            if (ax->pins[i] >= PLC_DIO_MAX_INDEX || kDioMap[ax->pins[i]].p_port == NULL) { pinErr = true; }
+        }
+    } else {
+        if (ax->pins[0] >= PLC_DIO_MAX_INDEX || kDioMap[ax->pins[0]].p_port == NULL ||
+            ax->pins[1] >= PLC_DIO_MAX_INDEX || kDioMap[ax->pins[1]].p_port == NULL) {
+            pinErr = true;
+        }
+    }
+
+    if (enabled == 0U || pinErr) {
+        ax->enabled = 0U;
+        ax->busy = 0U;
+        ax->curSpeedHz = 0.0f;
+        if (kind == 0U) {
+            apply_coil_pattern(ax, 0U);
+        } else if (ax->pins[2] < PLC_DIO_MAX_INDEX) {
+            fast_dio_write(ax->pins[2], ((subMode & 0x01U) != 0U) ? 1U : 0U);
+        }
+    } else {
+        if (kind == 1U && ax->pins[2] < PLC_DIO_MAX_INDEX) {
+            fast_dio_write(ax->pins[2], ((subMode & 0x01U) != 0U) ? 0U : 1U);
+        }
+        ax->enabled       = 1U;
+        ax->subMode       = subMode;
+        ax->ctrlMode      = ctrlMode;
+        ax->holdTorque    = hold;
+        ax->targetSpeedHz = (speedHz > 0.0f && !isnan(speedHz) && !isinf(speedHz)) ? speedHz : 0.0f;
+        ax->accelHz2      = (accelHz2 > 0.0f && !isnan(accelHz2) && !isinf(accelHz2)) ? accelHz2 : 0.0f;
+
+        if (ctrlMode == 2U) {
+            /* Velocity mode */
+            ax->relSign = (dir != 0U) ? -1 : 1;
+            ax->busy    = (run != 0U && ax->targetSpeedHz > 0.0f) ? 1U : 0U;
+            ax->done    = 0U;
+        } else if (ctrlMode == 1U) {
+            /* Absolute position mode */
+            ax->targetSteps = target;
+            if (run != 0U && ax->pos != target && ax->targetSpeedHz > 0.0f) {
+                ax->busy = 1U;
+                ax->done = 0U;
+            } else if (run == 0U) {
+                ax->busy = 0U;
+            }
+        } else {
+            /* Relative steps on rising edge of Run */
+            if (run != 0U && ax->prevRun == 0U && target != 0 && ax->targetSpeedHz > 0.0f) {
+                __disable_irq();
+                ax->targetSteps = (target < 0) ? -target : target;
+                ax->relSign     = (target < 0 || dir != 0U) ? -1 : 1;
+                ax->busy        = 1U;
+                ax->done        = 0U;
+                __enable_irq();
+            } else if (run == 0U && ax->busy == 0U) {
+                ax->done = 0U;
+            }
+        }
+        ax->prevRun = run;
+
+        if (kind == 0U && ax->busy == 0U) {
+            if (hold != 0U) {
+                uint8_t period = 4U;
+                apply_coil_pattern(ax, coil_pattern_for_phase(subMode, ax->coilPhase, &period));
+            } else {
+                apply_coil_pattern(ax, 0U);
+            }
+        }
+    }
+
+    bool anyBusy = false;
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        if (g_plc_hal_steppers[i].configured != 0U && g_plc_hal_steppers[i].busy != 0U) {
+            anyBusy = true;
+            break;
+        }
+    }
+    motion_timer_set_running(anyBusy);
+
+    __disable_irq();
+    int64_t posSnap = ax->pos;
+    uint8_t bsySnap = ax->busy;
+    uint8_t dnSnap  = ax->done;
+    __enable_irq();
+
+    if (p_pos  != NULL) { *p_pos  = posSnap; }
+    if (p_busy != NULL) { *p_busy = bsySnap; }
+    if (p_done != NULL) { *p_done = dnSnap; }
+    if (p_err  != NULL) { *p_err  = pinErr ? 1U : 0U; }
+    return !pinErr;
+}
+
+static bool hal_encoder_poll(uint8_t encIdx, uint8_t mode, uint16_t pinA, uint16_t pinB,
+                             uint8_t rst, int64_t *p_cnt, int32_t *p_vel)
+{
+    if (encIdx >= 4U || pinA >= PLC_DIO_MAX_INDEX || pinB >= PLC_DIO_MAX_INDEX ||
+        kDioMap[pinA].p_port == NULL || kDioMap[pinB].p_port == NULL) {
+        return false;
+    }
+    PlcEncoderInst_t *e = &g_plc_hal_encoders[encIdx];
+    bool wantHw = (mode == 0U) && ((pinA == 4U && pinB == 5U) || (pinA == 9U && pinB == 10U));
+
+    if (e->configured == 0U || e->pinA != pinA || e->pinB != pinB || e->hwMode != (wantHw ? 1U : 0U)) {
+        memset(e, 0, sizeof(*e));
+        e->pinA   = pinA;
+        e->pinB   = pinB;
+        e->hwMode = wantHw ? 1U : 0U;
+        e->lastPollMs = HAL_GetTick();
+        if (wantHw) {
+            TIM_TypeDef *tim = (pinA == 4U) ? TIM4 : TIM3;
+            uint8_t af       = (pinA == 4U) ? GPIO_AF2_TIM4 : GPIO_AF2_TIM3;
+            GPIO_InitTypeDef gi = {0};
+            gi.Mode      = GPIO_MODE_AF_PP;
+            gi.Pull      = GPIO_PULLUP;
+            gi.Speed     = GPIO_SPEED_FREQ_HIGH;
+            gi.Alternate = af;
+            gi.Pin       = kDioMap[pinA].pin;
+            HAL_GPIO_Init(kDioMap[pinA].p_port, &gi);
+            gi.Pin       = kDioMap[pinB].pin;
+            HAL_GPIO_Init(kDioMap[pinB].p_port, &gi);
+            g_plc_hal_dioMode[pinA] = DIO_MODE_ENCODER_AF;
+            g_plc_hal_dioMode[pinB] = DIO_MODE_ENCODER_AF;
+
+            tim->CR1   = 0U;
+            tim->SMCR  = TIM_ENCODERMODE_TI12;
+            tim->CCMR1 = TIM_CCMR1_CC1S_0 | TIM_CCMR1_CC2S_0 | (0x04U << TIM_CCMR1_IC1F_Pos) | (0x04U << TIM_CCMR1_IC2F_Pos);
+            tim->CCER  = 0U;
+            tim->PSC   = 0U;
+            tim->ARR   = 0xFFFFU;
+            tim->CNT   = 0U;
+            tim->CR1   = TIM_CR1_CEN;
+            e->lastHwCnt = 0U;
+        } else {
+            ensure_dio_mode(pinA, DIO_MODE_INPUT);
+            ensure_dio_mode(pinB, DIO_MODE_INPUT);
+            uint8_t a = (HAL_GPIO_ReadPin(kDioMap[pinA].p_port, kDioMap[pinA].pin) == GPIO_PIN_SET) ? 1U : 0U;
+            uint8_t b = (HAL_GPIO_ReadPin(kDioMap[pinB].p_port, kDioMap[pinB].pin) == GPIO_PIN_SET) ? 1U : 0U;
+            e->prevAB = (uint8_t)((a << 1U) | b);
+        }
+        e->configured = 1U;
+    }
+
+    if (rst != 0U) {
+        e->count = 0;
+        e->prevCount = 0;
+        if (e->hwMode != 0U) {
+            TIM_TypeDef *tim = (pinA == 4U) ? TIM4 : TIM3;
+            tim->CNT = 0U;
+            e->lastHwCnt = 0U;
+        }
+    }
+
+    if (e->hwMode != 0U) {
+        TIM_TypeDef *tim = (pinA == 4U) ? TIM4 : TIM3;
+        uint16_t cur = (uint16_t)tim->CNT;
+        int16_t delta = (int16_t)(cur - e->lastHwCnt);
+        e->lastHwCnt = cur;
+        e->count += (int64_t)delta;
+    } else {
+        static const int8_t kQuadLut[16] = { 0, -1, 1, 0, 1, 0, 0, -1, -1, 0, 0, 1, 0, 1, -1, 0 };
+        uint8_t a = (HAL_GPIO_ReadPin(kDioMap[pinA].p_port, kDioMap[pinA].pin) == GPIO_PIN_SET) ? 1U : 0U;
+        uint8_t b = (HAL_GPIO_ReadPin(kDioMap[pinB].p_port, kDioMap[pinB].pin) == GPIO_PIN_SET) ? 1U : 0U;
+        uint8_t ab = (uint8_t)((a << 1U) | b);
+        uint8_t idx = (uint8_t)((e->prevAB << 2U) | ab);
+        e->count += (int64_t)kQuadLut[idx];
+        e->prevAB = ab;
+    }
+
+    uint32_t nowMs = HAL_GetTick();
+    uint32_t dtMs  = nowMs - e->lastPollMs;
+    int32_t vel    = 0;
+    if (dtMs > 0U) {
+        int64_t dCnt = e->count - e->prevCount;
+        vel = (int32_t)((dCnt * 1000LL) / (int64_t)dtMs);
+        if (dtMs >= 50U) {
+            e->prevCount  = e->count;
+            e->lastPollMs = nowMs;
+        }
+    }
+
+    if (p_cnt != NULL) { *p_cnt = e->count; }
+    if (p_vel != NULL) { *p_vel = vel; }
+    return true;
+}
 
 static uint8_t exti_line_from_pin(uint16_t pin)
 {
@@ -2235,7 +2696,9 @@ bool PLC_HAL_Init(void)
         .retentive_write  = hal_retentive_write,
         .retentive_read   = hal_retentive_read,
         .comm_exec        = hal_comm_exec,
-        .int_capture_poll = hal_int_capture_poll
+        .int_capture_poll = hal_int_capture_poll,
+        .stepper_update   = hal_stepper_update,
+        .encoder_poll     = hal_encoder_poll
     };
 
     if (VM_Init(&g_plc_hal_vm, &vtable) != VM_OK) {
@@ -2350,6 +2813,7 @@ void PLC_HAL_PollProtocol(void)
     // If an upload just committed successfully, persist the EEPROM header
     if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage && g_plc_hal_eepromReady) {
         stop_all_pwm_outputs();
+        stop_all_motion_axes();
         memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
         g_plc_hal_safeOutputsApplied = false;
         reset_shield_peripherals();
@@ -2395,6 +2859,7 @@ static void update_status_indicator_leds(void)
 static void force_safe_outputs(void)
 {
     stop_all_pwm_outputs();
+    stop_all_motion_axes();
     uint8_t fltPin = g_plc_hal_unitConfig.faultOutputPin;
     uint8_t estPin = g_plc_hal_unitConfig.estopOutputPin;
     for (uint16_t ch = 0U; ch < PLC_DIO_MAX_INDEX; ch++) {
