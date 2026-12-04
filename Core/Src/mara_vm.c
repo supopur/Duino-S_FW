@@ -71,7 +71,13 @@ static bool slot_in_bounds(uint16_t slotId)
     }
 }
 
-static uint8_t read_bool(const VmInstance_t *p_vm, uint16_t slotId)
+#if defined(__GNUC__)
+#define VM_NOINLINE __attribute__((noinline))
+#else
+#define VM_NOINLINE
+#endif
+
+static VM_NOINLINE uint8_t read_bool(const VmInstance_t *p_vm, uint16_t slotId)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -84,7 +90,7 @@ static uint8_t read_bool(const VmInstance_t *p_vm, uint16_t slotId)
     }
 }
 
-static int32_t read_int(const VmInstance_t *p_vm, uint16_t slotId)
+static VM_NOINLINE int32_t read_int(const VmInstance_t *p_vm, uint16_t slotId)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -97,7 +103,7 @@ static int32_t read_int(const VmInstance_t *p_vm, uint16_t slotId)
     }
 }
 
-static int64_t read_long(const VmInstance_t *p_vm, uint16_t slotId)
+static VM_NOINLINE int64_t read_long(const VmInstance_t *p_vm, uint16_t slotId)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -110,7 +116,7 @@ static int64_t read_long(const VmInstance_t *p_vm, uint16_t slotId)
     }
 }
 
-static float read_float(const VmInstance_t *p_vm, uint16_t slotId)
+static VM_NOINLINE float read_float(const VmInstance_t *p_vm, uint16_t slotId)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -143,7 +149,7 @@ static uint8_t vm_encode_ch455g_seg(int32_t code, bool dp)
     return seg;
 }
 
-static void write_bool(VmInstance_t *p_vm, uint16_t slotId, uint8_t val)
+static VM_NOINLINE void write_bool(VmInstance_t *p_vm, uint16_t slotId, uint8_t val)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -157,7 +163,7 @@ static void write_bool(VmInstance_t *p_vm, uint16_t slotId, uint8_t val)
     }
 }
 
-static void write_int(VmInstance_t *p_vm, uint16_t slotId, int32_t val)
+static VM_NOINLINE void write_int(VmInstance_t *p_vm, uint16_t slotId, int32_t val)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -170,7 +176,7 @@ static void write_int(VmInstance_t *p_vm, uint16_t slotId, int32_t val)
     }
 }
 
-static void write_long(VmInstance_t *p_vm, uint16_t slotId, int64_t val)
+static VM_NOINLINE void write_long(VmInstance_t *p_vm, uint16_t slotId, int64_t val)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -183,7 +189,7 @@ static void write_long(VmInstance_t *p_vm, uint16_t slotId, int64_t val)
     }
 }
 
-static void write_float(VmInstance_t *p_vm, uint16_t slotId, float val)
+static VM_NOINLINE void write_float(VmInstance_t *p_vm, uint16_t slotId, float val)
 {
     uint16_t idx  = slotId & VM_SLOT_INDEX_MASK;
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
@@ -1851,20 +1857,25 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_CTU: {
-                nextPc = pc + 16U;
+                nextPc = pc + 20U;
                 if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 14U]);
+                uint16_t ldSlot   = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t lvSlot   = read_u16_le(&p_vm->imageBuf[pc + 18U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
                     VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
                     int32_t cv = (int32_t)p_st->timer_ms;
                     int32_t pv = read_int(p_vm, pvSlot);
                     uint8_t cuVal = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
                     uint8_t rVal  = (rSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rSlot) != 0U) ? 1U : 0U;
+                    uint8_t ldVal = (ldSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, ldSlot) != 0U) ? 1U : 0U;
                     if (rVal != 0U) {
                         cv = 0;
+                    } else if (ldVal != 0U) {
+                        cv = read_int(p_vm, lvSlot);
                     } else if (enabled && cuVal != 0U && p_st->prevBool == 0U) {
                         cv++;
                     }
@@ -1905,13 +1916,15 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_CTUD: {
-                nextPc = pc + 20U;
+                nextPc = (flags == 1U) ? (pc + 24U) : (pc + 20U);
                 if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t cdSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
                 uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 14U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 16U]);
+                uint16_t ldSlot   = (flags == 1U) ? read_u16_le(&p_vm->imageBuf[pc + 18U]) : VM_SLOT_ALWAYS_ENABLED;
+                uint16_t lvSlot   = (flags == 1U) ? read_u16_le(&p_vm->imageBuf[pc + 20U]) : 0U;
                 if (enabled && stateIdx < VM_MAX_STATE_SLOTS) {
                     VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
                     uint8_t cu = read_bool(p_vm, srcA);
@@ -1925,6 +1938,8 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     int32_t pv = read_int(p_vm, pvSlot);
                     if (read_bool(p_vm, rSlot) != 0U) {
                         cv = 0;
+                    } else if (ldSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, ldSlot) != 0U) {
+                        cv = read_int(p_vm, lvSlot);
                     } else {
                         if (cuEdge) { cv++; }
                         if (cdEdge && cv > 0) { cv--; }
@@ -2268,6 +2283,58 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 }
                 write_bool(p_vm, dst, dn);
                 if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, err); }
+                break;
+            }
+            case VM_OP_SYSTEM_CMD: {
+                nextPc = pc + 16U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
+                uint16_t argSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
+                uint16_t errSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
+                uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
+                uint8_t dn = 0U, err = 0U;
+                bool abortScan = false;
+                if (stateIdx < VM_MAX_STATE_SLOTS) {
+                    VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
+                    uint8_t trg = (enabled && read_bool(p_vm, srcA) != 0U) ? 1U : 0U;
+                    if (trg != 0U && p_st->prevBool == 0U) {
+                        int32_t arg = (argSlot != VM_SLOT_ALWAYS_ENABLED) ? read_int(p_vm, argSlot) : 0;
+                        dn = 1U;
+                        switch (flags) {
+                            case 0U: // FAULT
+                                p_vm->runState      = VM_STATE_FAULT;
+                                p_vm->lastFaultCode = (arg > 0) ? (VmStatus_t)arg : VM_ERR_PARAM;
+                                p_vm->lastFaultPc   = (uint16_t)pc;
+                                abortScan = true;
+                                break;
+                            case 1U: // STOP
+                                p_vm->runState = VM_STATE_STOPPED;
+                                abortScan = true;
+                                break;
+                            case 2U: // PAUSE
+                                p_vm->runState = VM_STATE_PAUSED;
+                                abortScan = true;
+                                break;
+                            case 3U: // ESTOP
+                                p_vm->estopActive = 1U;
+                                p_vm->runState    = VM_STATE_ESTOP;
+                                abortScan = true;
+                                break;
+                            default:
+                                if (p_vm->hal.system_cmd != NULL) {
+                                    if (!p_vm->hal.system_cmd(flags, arg)) { err = 1U; dn = 0U; }
+                                } else {
+                                    err = 1U; dn = 0U;
+                                }
+                                break;
+                        }
+                    }
+                    p_st->prevBool = trg;
+                }
+                write_bool(p_vm, dst, dn);
+                if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, err); }
+                if (abortScan) {
+                    return (p_vm->runState == VM_STATE_FAULT) ? p_vm->lastFaultCode : VM_OK;
+                }
                 break;
             }
             case VM_OP_IO_READ: {

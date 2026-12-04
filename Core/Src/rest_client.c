@@ -115,12 +115,30 @@ static bool parse_json_float(const char *p_body, const char *p_key, float *p_out
     while (*p_search != '\0' && (isspace((unsigned char)*p_search) || *p_search == '"')) {
         p_search++;
     }
-    char *p_end = NULL;
-    float val = strtof(p_search, &p_end);
-    if (p_end == p_search) {
+    bool neg = false;
+    if (*p_search == '-') { neg = true; p_search++; }
+    else if (*p_search == '+') { p_search++; }
+    double acc = 0.0;
+    bool hasDigit = false;
+    while (*p_search >= '0' && *p_search <= '9') {
+        acc = acc * 10.0 + (double)(*p_search - '0');
+        hasDigit = true;
+        p_search++;
+    }
+    if (*p_search == '.') {
+        p_search++;
+        double scale = 0.1;
+        while (*p_search >= '0' && *p_search <= '9') {
+            acc += (double)(*p_search - '0') * scale;
+            scale *= 0.1;
+            hasDigit = true;
+            p_search++;
+        }
+    }
+    if (!hasDigit) {
         return false;
     }
-    *p_out = val;
+    *p_out = (float)(neg ? -acc : acc);
     return true;
 }
 

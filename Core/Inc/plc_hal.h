@@ -14,8 +14,8 @@ extern "C" {
 
 #define PLC_HAL_FW_VERSION       0x00010000U
 #define PLC_HAL_MODEL_ID         0x0407U
-#define PLC_HAL_CDC_RX_BUF_SIZE   2048U
-#define PLC_HAL_RS485_RX_BUF_SIZE 2048U
+#define PLC_HAL_CDC_RX_BUF_SIZE   1024U
+#define PLC_HAL_RS485_RX_BUF_SIZE 1024U
 #define PLC_HAL_EEPROM_HDR_ADDR     0x0000U
 #define PLC_HAL_EEPROM_IMG_ADDR     0x0020U
 #define PLC_HAL_EEPROM_RET_ADDR     0x7020U
@@ -50,6 +50,16 @@ void PLC_HAL_CdcRxPush(const uint8_t *p_data, uint32_t lenBytes);
 
 // Drain USB CDC RX ring buffer into MaraProt (called from FreeRTOS comm task).
 void PLC_HAL_PollProtocol(void);
+
+// Run one MaraProt frame received over HTTP; returns the response length written to p_resp
+// (at least PROT_MAX_FRAME_BYTES, may alias p_req). Authorisation is the caller's job.
+uint16_t PLC_HAL_HttpMara(const uint8_t *p_req, uint16_t reqLen, uint8_t *p_resp);
+
+// Constant-time comparison against the unit password.
+bool PLC_HAL_CheckPassword(const char *p_candidate);
+
+// Hold the VM scan and make outputs safe around a CPU-stalling flash erase.
+void PLC_HAL_FlashGuard(bool active);
 
 // Step all active MaraVM threads according to a 5 ms base tick.
 void PLC_HAL_StepVmTick(uint32_t tick5msCount);

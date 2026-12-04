@@ -48,6 +48,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/bme280.c
     Core/Src/ch455g.c
     Core/Src/ds18b20.c
+    Core/Src/http_server.c
     Core/Src/hw_tim7.c
     Core/Src/mara_vm.c
     Core/Src/mara_prot.c

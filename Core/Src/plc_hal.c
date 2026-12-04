@@ -7,6 +7,7 @@
 #include "cmsis_os.h"
 #include "dac.h"
 #include "ds18b20.h"
+#include "http_server.h"
 #include "hw_tim7.h"
 #include "i2c.h"
 #include "iwdg.h"
@@ -133,7 +134,11 @@ static const uint8_t kPwmIndexToDio[PLC_PWM_COUNT] = {
 // Place VM workspace and protocol buffers in zero-wait-state 64 KB CCMRAM
 __attribute__((section(".ccmram"))) static VmInstance_t   g_plc_hal_vm;
 __attribute__((section(".ccmram"))) static ProtInstance_t g_plc_hal_prot;
+__attribute__((section(".ccmram"))) static ProtInstance_t g_plc_hal_httpProt;
 static ProtInstance_t g_plc_hal_rs485Prot;
+static uint8_t          *g_plc_hal_httpResp    = NULL;
+static uint16_t          g_plc_hal_httpRespLen = 0U;
+static volatile bool     g_plc_hal_flashBusy   = false;
 
 static PlcDioMode_t      g_plc_hal_dioMode[PLC_DIO_MAX_INDEX];
 static Bl24c256aDev_t    g_plc_hal_eeprom;
@@ -860,8 +865,10 @@ static uint8_t hal_di_read(uint16_t channel)
     if (channel >= PLC_DIO_MAX_INDEX || kDioMap[channel].p_port == NULL) {
         return 0U;
     }
-    ensure_dio_mode(channel, DIO_MODE_INPUT);
-    return (HAL_GPIO_ReadPin(kDioMap[channel].p_port, kDioMap[channel].pin) == GPIO_PIN_SET) ? 1U : 0U;
+    if (g_plc_hal_dioMode[channel] != DIO_MODE_INPUT) {
+        ensure_dio_mode(channel, DIO_MODE_INPUT);
+    }
+    return ((kDioMap[channel].p_port->IDR & kDioMap[channel].pin) != 0U) ? 1U : 0U;
 }
 
 static void hal_do_write(uint16_t channel, uint8_t val)
@@ -869,9 +876,11 @@ static void hal_do_write(uint16_t channel, uint8_t val)
     if (channel >= PLC_DIO_MAX_INDEX || kDioMap[channel].p_port == NULL) {
         return;
     }
-    ensure_dio_mode(channel, DIO_MODE_OUTPUT);
-    GPIO_PinState state = (val != 0U) ? GPIO_PIN_SET : GPIO_PIN_RESET;
-    HAL_GPIO_WritePin(kDioMap[channel].p_port, kDioMap[channel].pin, state);
+    if (g_plc_hal_dioMode[channel] != DIO_MODE_OUTPUT) {
+        ensure_dio_mode(channel, DIO_MODE_OUTPUT);
+    }
+    kDioMap[channel].p_port->BSRR = (val != 0U) ? (uint32_t)kDioMap[channel].pin
+                                                : ((uint32_t)kDioMap[channel].pin << 16U);
 }
 
 static int32_t hal_ai_read(uint16_t channel)
@@ -2724,6 +2733,95 @@ static bool hal_set_station_id(uint8_t stationId)
     return true;
 }
 
+static void force_safe_outputs(void);
+
+static bool hal_system_cmd(uint8_t cmd, int32_t arg)
+{
+    (void)arg;
+    switch (cmd) {
+        case 4U: // CLEAR_RETENTIVE
+            memset(g_plc_hal_retRam, 0, sizeof(g_plc_hal_retRam));
+            for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
+                g_plc_hal_retDirty[i] = true;
+            }
+            return true;
+        case 5U: // FLUSH_RETENTIVE
+            for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
+                if (g_plc_hal_retDirty[i]) {
+                    g_plc_hal_retLastFlushMs[i] = 0U;
+                }
+            }
+            return true;
+        case 6U: // REBOOT
+            force_safe_outputs();
+            NVIC_SystemReset();
+            return true;
+        case 7U: // ENTER_DFU
+            force_safe_outputs();
+            enter_rom_dfu();
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool http_tx_send(const uint8_t *p_data, uint16_t lenBytes)
+{
+    if (g_plc_hal_httpResp == NULL || p_data == NULL || lenBytes > PROT_MAX_FRAME_BYTES) {
+        return false;
+    }
+    memcpy(g_plc_hal_httpResp, p_data, lenBytes);
+    g_plc_hal_httpRespLen = lenBytes;
+    return true;
+}
+
+uint16_t PLC_HAL_HttpMara(const uint8_t *p_req, uint16_t reqLen, uint8_t *p_resp)
+{
+    if (!g_plc_hal_ready || p_req == NULL || p_resp == NULL) {
+        return 0U;
+    }
+    // The HTTP server has already authorised this opcode (per request), so the
+    // instance-wide MaraProt login is disabled and never shared between browsers.
+    sync_prot_unit_config(&g_plc_hal_httpProt);
+    g_plc_hal_httpProt.authRequired = false;
+    g_plc_hal_httpProt.authValid    = false;
+    g_plc_hal_httpProt.rxState      = PROT_RX_SOF0;
+    g_plc_hal_httpResp              = p_resp;
+    g_plc_hal_httpRespLen           = 0U;
+    PROT_FeedBuffer(&g_plc_hal_httpProt, p_req, reqLen);   /* p_resp may alias p_req */
+    g_plc_hal_httpResp = NULL;
+    return g_plc_hal_httpRespLen;
+}
+
+bool PLC_HAL_CheckPassword(const char *p_candidate)
+{
+    if (p_candidate == NULL) {
+        return false;
+    }
+    size_t expLen  = strlen(g_plc_hal_password);
+    size_t candLen = strlen(p_candidate);
+    uint8_t diff   = (expLen == candLen) ? 0U : 1U;
+    for (size_t i = 0U; i < candLen; i++) {
+        diff |= (uint8_t)(p_candidate[i] ^ g_plc_hal_password[(i < expLen) ? i : 0U]);
+    }
+    return diff == 0U;
+}
+
+void PLC_HAL_FlashGuard(bool active)
+{
+    if (!active) {
+        g_plc_hal_flashBusy = false;
+        return;
+    }
+    g_plc_hal_flashBusy = true;
+    osDelay(10U);   /* let a VM scan in progress finish */
+    if (g_plc_hal_unitConfig.safeOutputsOnStop != 0U) {
+        force_safe_outputs();
+    } else {
+        stop_all_motion_axes();
+    }
+}
+
 bool PLC_HAL_Init(void)
 {
     memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
@@ -2748,7 +2846,8 @@ bool PLC_HAL_Init(void)
         .encoder_poll     = hal_encoder_poll,
         .get_sys_info     = hal_get_sys_info,
         .rtc_set_unix_sec = hal_rtc_set_unix_sec,
-        .set_station_id   = hal_set_station_id
+        .set_station_id   = hal_set_station_id,
+        .system_cmd       = hal_system_cmd
     };
 
     if (VM_Init(&g_plc_hal_vm, &vtable) != VM_OK) {
@@ -2797,6 +2896,15 @@ bool PLC_HAL_Init(void)
         g_plc_hal_prot.unitConfig = g_plc_hal_unitConfig;
     }
 
+    if (ethMode) {
+        ProtTransport_t httpTransport = transport;
+        httpTransport.kind    = PROT_TRANSPORT_TCP_IP;
+        httpTransport.tx_send = http_tx_send;
+        if (PROT_Init(&g_plc_hal_httpProt, &g_plc_hal_vm, &httpTransport)) {
+            HTTP_Server_Init();
+        }
+    }
+
     ProtTransport_t rs485Transport = transport;
     rs485Transport.kind            = PROT_TRANSPORT_RS485;
     rs485Transport.tx_send         = rs485_tx_send;
@@ -2828,6 +2936,7 @@ void PLC_HAL_CdcRxPush(const uint8_t *p_data, uint32_t lenBytes)
 void PLC_HAL_PollProtocol(void)
 {
     poll_comm_mode_switch();
+    HTTP_Server_Poll();
 
     if (g_plc_hal_netCfgPending && ((int32_t)(HAL_GetTick() - g_plc_hal_netCfgApplyTickMs) >= 0)) {
         g_plc_hal_netCfgPending = false;
@@ -2930,7 +3039,7 @@ static void force_safe_outputs(void)
 void PLC_HAL_StepVmTick(uint32_t tick5msCount)
 {
     bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
-    if (!g_plc_hal_ready || uploadActive) {
+    if (!g_plc_hal_ready || uploadActive || g_plc_hal_flashBusy) {
         return;
     }
 

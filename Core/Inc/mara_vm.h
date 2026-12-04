@@ -150,6 +150,7 @@ typedef enum {
     VM_OP_TOTALIZER   = 0x69,
     VM_OP_SCAN_INFO   = 0x6A,
     VM_OP_SET_INFO    = 0x6B,
+    VM_OP_SYSTEM_CMD  = 0x6C,
     VM_OP_IO_READ     = 0x70,
     VM_OP_IO_WRITE    = 0x71,
     VM_OP_IO_PWM      = 0x72,
@@ -216,6 +217,7 @@ typedef struct {
     bool     (*get_sys_info)(uint8_t *p_ethUp, uint8_t *p_stationId, uint32_t *p_uptimeMs);
     bool     (*rtc_set_unix_sec)(int64_t unixSec);
     bool     (*set_station_id)(uint8_t stationId);
+    bool     (*system_cmd)(uint8_t cmd, int32_t arg);
 } VmHalVtable_t;
 
 typedef struct {

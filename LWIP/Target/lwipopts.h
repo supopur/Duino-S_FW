@@ -50,13 +50,13 @@
 /*----- Value in opt.h for LWIP_DHCP: 0 -----*/
 #define LWIP_DHCP 1
 /*----- Default Value for MEMP_NUM_UDP_PCB: 4 ---*/
-#define MEMP_NUM_UDP_PCB 8
+#define MEMP_NUM_UDP_PCB 6
 /*----- Default Value for MEMP_NUM_TCP_PCB: 5 ---*/
-#define MEMP_NUM_TCP_PCB 8
+#define MEMP_NUM_TCP_PCB 14
 /*----- Value in opt.h for MEM_ALIGNMENT: 1 -----*/
 #define MEM_ALIGNMENT 4
 /*----- Default Value for MEM_SIZE: 1600 ---*/
-#define MEM_SIZE 16384
+#define MEM_SIZE 8192
 /*----- Default Value for MEMP_NUM_SYS_TIMEOUT: 5 ---*/
 #define MEMP_NUM_SYS_TIMEOUT 8
 /*----- Value in opt.h for LWIP_ETHERNET: LWIP_ARP || PPPOE_SUPPORT -*/

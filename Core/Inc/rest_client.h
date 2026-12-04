@@ -10,10 +10,10 @@ extern "C" {
 #include <stdbool.h>
 #include <stdint.h>
 
-#define REST_MAX_SLOTS      8U
-#define REST_MAX_URL_LEN    200U
-#define REST_MAX_KEY_LEN    64U
-#define REST_RX_BUF_BYTES   512U
+#define REST_MAX_SLOTS      4U
+#define REST_MAX_URL_LEN    128U
+#define REST_MAX_KEY_LEN    32U
+#define REST_RX_BUF_BYTES   384U
 
 typedef struct {
     const char *p_url;
