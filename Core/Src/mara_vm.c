@@ -811,6 +811,35 @@ void VM_CheckEStop(VmInstance_t *p_vm)
     }
 }
 
+/* Writes an optional output pin: a slot of VM_SLOT_ALWAYS_ENABLED means "not wired". */
+static void write_opt_bool(VmInstance_t *p_vm, uint16_t slotId, bool val)
+{
+    if (slotId != VM_SLOT_ALWAYS_ENABLED) {
+        write_bool(p_vm, slotId, val ? 1U : 0U);
+    }
+}
+
+/* One sensor read through the HAL. False when no HAL hook is installed. */
+static bool vm_comm_read(VmInstance_t *p_vm, uint8_t kind, uint16_t srcA, int64_t tx,
+                         int64_t *p_rx, int32_t *p_err)
+{
+    *p_rx  = 0;
+    *p_err = 1;
+    if (p_vm->hal.comm_exec == NULL) {
+        return false;
+    }
+    p_vm->hal.comm_exec(kind, srcA, tx, p_rx, p_err);
+    return true;
+}
+
+static float vm_bits_to_float(int64_t raw)
+{
+    uint32_t bits = (uint32_t)(uint64_t)raw;
+    float    f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
 /* Instruction length in bytes for every fixed-length opcode (indexed by opcode; 8 for all
  * others, whose cases compute their own length). One bounds check before the dispatch replaces a
  * "nextPc = pc + N; if (nextPc > size) break;" pair in each case. Generated from the cases. */
@@ -2542,38 +2571,26 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     nextPc = pc + 12U;
                     if (nextPc > p_vm->imageSizeBytes) { break; }
                     uint16_t okSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
-                    if (enabled && p_vm->hal.comm_exec != NULL) {
-                        int64_t rxVal = 0;
-                        int32_t err   = 1;
-                        p_vm->hal.comm_exec(VM_COMM_TMP75, srcA, 0, &rxVal, &err);
-                        uint32_t fBits = (uint32_t)(uint64_t)rxVal;
-                        float tempC = 0.0f;
-                        memcpy(&tempC, &fBits, sizeof(tempC));
-                        write_float(p_vm, dst, tempC);
-                        if (okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_bool(p_vm, okSlot, (err == 0) ? 1U : 0U);
-                        }
-                    } else if (!enabled && okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                        write_bool(p_vm, okSlot, 0U);
+                    int64_t  rxVal;
+                    int32_t  err;
+                    if (enabled && vm_comm_read(p_vm, VM_COMM_TMP75, srcA, 0, &rxVal, &err)) {
+                        write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        write_opt_bool(p_vm, okSlot, err == 0);
+                    } else if (!enabled) {
+                        write_opt_bool(p_vm, okSlot, false);
                     }
                 } else if (flags == VM_COMM_DS18B20) {
                     nextPc = pc + 20U;
                     if (nextPc > p_vm->imageSizeBytes) { break; }
                     uint16_t okSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint64_t rom64  = read_u64_le(&p_vm->imageBuf[pc + 12U]);
-                    if (enabled && p_vm->hal.comm_exec != NULL) {
-                        int64_t rxVal = 0;
-                        int32_t err   = 1;
-                        p_vm->hal.comm_exec(VM_COMM_DS18B20, srcA, (int64_t)rom64, &rxVal, &err);
-                        uint32_t fBits = (uint32_t)(uint64_t)rxVal;
-                        float tempC = 0.0f;
-                        memcpy(&tempC, &fBits, sizeof(tempC));
-                        write_float(p_vm, dst, tempC);
-                        if (okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_bool(p_vm, okSlot, (err == 0) ? 1U : 0U);
-                        }
-                    } else if (!enabled && okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                        write_bool(p_vm, okSlot, 0U);
+                    int64_t  rxVal;
+                    int32_t  err;
+                    if (enabled && vm_comm_read(p_vm, VM_COMM_DS18B20, srcA, (int64_t)rom64, &rxVal, &err)) {
+                        write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        write_opt_bool(p_vm, okSlot, err == 0);
+                    } else if (!enabled) {
+                        write_opt_bool(p_vm, okSlot, false);
                     }
                 } else if (flags == VM_COMM_CH455G) {
                     nextPc = pc + 24U;
@@ -2732,10 +2749,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     uint16_t humSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t prsSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                     uint16_t okSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
-                    if (enabled && p_vm->hal.comm_exec != NULL) {
-                        int64_t rxVal = 0;
-                        int32_t err   = 1;
-                        p_vm->hal.comm_exec(VM_COMM_BME280, srcA, 0, &rxVal, &err);
+                    int64_t  rxVal;
+                    int32_t  err;
+                    if (enabled && vm_comm_read(p_vm, VM_COMM_BME280, srcA, 0, &rxVal, &err)) {
                         int16_t  t_x100 = (int16_t)(uint16_t)((uint64_t)rxVal & 0xFFFFULL);
                         uint16_t h_x100 = (uint16_t)(((uint64_t)rxVal >> 16U) & 0xFFFFULL);
                         uint32_t p_pa   = (uint32_t)(((uint64_t)rxVal >> 32U) & 0xFFFFFFFFULL);
@@ -2746,32 +2762,27 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         if (prsSlot != VM_SLOT_ALWAYS_ENABLED) {
                             write_float(p_vm, prsSlot, (float)p_pa / 100.0f);
                         }
-                        if (okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_bool(p_vm, okSlot, (err == 0) ? 1U : 0U);
-                        }
-                    } else if (!enabled && okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                        write_bool(p_vm, okSlot, 0U);
+                        write_opt_bool(p_vm, okSlot, err == 0);
+                    } else if (!enabled) {
+                        write_opt_bool(p_vm, okSlot, false);
                     }
                 } else if (flags == VM_COMM_SHT40) {
                     nextPc = pc + 12U;
                     if (nextPc > p_vm->imageSizeBytes) { break; }
                     uint16_t humSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t okSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
-                    if (enabled && p_vm->hal.comm_exec != NULL) {
-                        int64_t rxVal = 0;
-                        int32_t err   = 1;
-                        p_vm->hal.comm_exec(VM_COMM_SHT40, srcA, 0, &rxVal, &err);
+                    int64_t  rxVal;
+                    int32_t  err;
+                    if (enabled && vm_comm_read(p_vm, VM_COMM_SHT40, srcA, 0, &rxVal, &err)) {
                         int16_t  t_x100 = (int16_t)(uint16_t)((uint64_t)rxVal & 0xFFFFULL);
                         uint16_t h_x100 = (uint16_t)(((uint64_t)rxVal >> 16U) & 0xFFFFULL);
                         write_float(p_vm, dst, (float)t_x100 / 100.0f);
                         if (humSlot != VM_SLOT_ALWAYS_ENABLED) {
                             write_float(p_vm, humSlot, (float)h_x100 / 100.0f);
                         }
-                        if (okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_bool(p_vm, okSlot, (err == 0) ? 1U : 0U);
-                        }
-                    } else if (!enabled && okSlot != VM_SLOT_ALWAYS_ENABLED) {
-                        write_bool(p_vm, okSlot, 0U);
+                        write_opt_bool(p_vm, okSlot, err == 0);
+                    } else if (!enabled) {
+                        write_opt_bool(p_vm, okSlot, false);
                     }
                 }
                 break;
