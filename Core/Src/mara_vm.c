@@ -811,6 +811,20 @@ void VM_CheckEStop(VmInstance_t *p_vm)
     }
 }
 
+/* Instruction length in bytes for every fixed-length opcode (indexed by opcode; 8 for all
+ * others, whose cases compute their own length). One bounds check before the dispatch replaces a
+ * "nextPc = pc + N; if (nextPc > size) break;" pair in each case. Generated from the cases. */
+static const uint8_t kVmOpLen[128] = {
+     8,  8, 16,  8,  8,  8,  8,  8,  8,  8, 24, 24,  8,  8,  8,  8,
+     8,  8,  8,  8,  8,  8,  8, 12, 12,  8, 12, 12, 12, 12,  8,  8,
+    12, 12, 12, 12, 12, 12, 12, 12,  8,  8,  8,  8,  8, 12, 16, 16,
+    20, 12, 12, 12, 44,  8,  8,  8, 12, 12, 16,  8,  8,  8, 12,  8,
+    12, 12, 12, 12, 12, 12, 12, 16, 12,  8,  8,  8,  8,  8,  8,  8,
+    16, 12, 12, 12,  8, 12, 16, 16, 20, 16,  8,  8,  8,  8,  8,  8,
+     8, 32, 32, 12, 16,  8, 12, 12, 16, 12, 20, 16, 16,  8,  8,  8,
+     8,  8, 12,  8,  8,  8, 36, 32, 32, 20, 24,  8,  8,  8,  8,  8,
+};
+
 VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
 {
     if (p_vm == NULL || threadId >= VM_THREAD_COUNT) {
@@ -856,14 +870,15 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             continue;
         }
 
-        // Fixed word counts per instruction format
-        uint32_t nextPc = pc + 8U;
+        // Fixed word counts per instruction format (variable-length cases override nextPc)
+        uint32_t nextPc = pc + ((opcode < sizeof(kVmOpLen)) ? kVmOpLen[opcode] : 8U);
+        if (nextPc > p_vm->imageSizeBytes) {
+            break;
+        }
         bool     enabled = (enSlot == VM_SLOT_ALWAYS_ENABLED) || (read_bool(p_vm, enSlot) != 0U);
 
         switch (opcode) {
             case VM_OP_ESTOP_CHECK: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t tripSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t srcSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -931,8 +946,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PACK8: {
-                nextPc = pc + 24U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint8_t packed = 0U;
                     for (uint8_t i = 0U; i < 8U; i++) {
@@ -947,8 +960,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_UNPACK8: {
-                nextPc = pc + 24U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint32_t val = (uint32_t)read_int(p_vm, srcA);
                     for (uint8_t i = 0U; i < 8U; i++) {
@@ -994,8 +1005,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             }
             case VM_OP_RS:
             case VM_OP_SR: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t nqSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -1017,8 +1026,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_LD_CONTACT: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint8_t  opVal    = read_bool(p_vm, srcA);
                 uint8_t  pass     = 0U;
@@ -1036,8 +1043,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_LD_COIL: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint8_t  pwr      = enabled ? 1U : 0U;
                 if (flags == VM_LD_COIL_NORMAL) {
@@ -1062,8 +1067,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             case VM_OP_MUL:
             case VM_OP_MIN:
             case VM_OP_MAX: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (enabled) {
                     uint8_t dstType = (uint8_t)(dst >> VM_SLOT_TYPE_SHIFT);
@@ -1103,8 +1106,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             }
             case VM_OP_DIV:
             case VM_OP_MOD: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t srcB    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t errSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -1190,8 +1191,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_POW: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     float a = read_float(p_vm, srcA);
@@ -1207,8 +1206,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ATAN2: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     float y = read_float(p_vm, srcA);
@@ -1218,8 +1215,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_BITWISE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint32_t a = (uint32_t)read_int(p_vm, srcA);
@@ -1249,8 +1244,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_WORDSWAP: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t srcB   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t hiSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
@@ -1272,8 +1265,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_CLAMP: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t minSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t maxSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -1311,8 +1302,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SCALE: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t iLoSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t iHiSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t oLoSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1330,8 +1319,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_RANDOM: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t minSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t maxSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1374,8 +1361,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PID: {
-                nextPc = pc + 20U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t spSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t kpSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
@@ -1388,8 +1373,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PID_EX: {
-                nextPc = pc + 44U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t spSlot     = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t kpSlot     = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t kiSlot     = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1414,8 +1397,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_LOWPASS: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t alpSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled && stateIdx < VM_MAX_STATE_SLOTS) {
@@ -1436,8 +1417,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_MOVING_AVG: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rstSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t maIdx   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled && maIdx < VM_MAX_MOVAVG_INSTANCES) {
@@ -1466,8 +1445,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_DEBOUNCE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t tmsSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled && stateIdx < VM_MAX_STATE_SLOTS) {
@@ -1522,8 +1499,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ARRAY_READ: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t oobSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (enabled) {
                     uint8_t arrIdx = flags;
@@ -1541,8 +1516,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ARRAY_WRITE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t valSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (enabled) {
                     uint8_t arrIdx = flags;
@@ -1558,8 +1531,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_INT_CAPTURE: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t flgSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t diChan     = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1628,8 +1599,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             case VM_OP_CMP_GE:
             case VM_OP_CMP_LT:
             case VM_OP_CMP_LE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t srcB = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (enabled) {
                     uint8_t tA = (uint8_t)(srcA >> VM_SLOT_TYPE_SHIFT);
@@ -1660,8 +1629,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_IN_RANGE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t minSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t maxSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -1691,8 +1658,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_HYSTERESIS: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t loSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t hiSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1708,8 +1673,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SEL: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t x0Slot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t x1Slot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -1723,8 +1686,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_TON: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t ptSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t etSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1804,8 +1765,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PULSE_GEN: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t tLoSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
@@ -1827,8 +1786,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PULSE_LEN: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t lenSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
@@ -1860,8 +1817,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ONE_SHOT: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
                     uint8_t cur  = enabled ? read_bool(p_vm, srcA) : 0U;
@@ -1872,8 +1827,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_F_TRIG: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
                     uint8_t cur  = enabled ? read_bool(p_vm, srcA) : 0U;
@@ -1884,8 +1837,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_TOGGLE: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t sSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t nqSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1913,8 +1864,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_TONR: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t ptSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t etSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1942,8 +1891,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_CTU: {
-                nextPc = pc + 20U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -1974,8 +1921,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_CTD: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t ldSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t pvSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t cvSlot   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2042,8 +1987,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_DECODE_DATE: {
-                nextPc = pc + 32U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t monSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t daySlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
@@ -2070,8 +2013,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ENCODE_DATE: {
-                nextPc = pc + 32U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 if (enabled) {
                     uint16_t monSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t daySlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
@@ -2094,8 +2035,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_WEEKLY_SCHED: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t onMin  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t offMin = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint8_t  qOut   = 0U;
@@ -2117,8 +2056,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_RAMP: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t upSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t dnSlot   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t rstSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2219,8 +2156,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_DEADBAND: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t dbSlot   = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
@@ -2238,8 +2173,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SPLITRANGE: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t midSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t y2Slot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (enabled) {
@@ -2267,8 +2200,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_PWM_SSR: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t prdSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t minOn    = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t minOff   = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2298,8 +2229,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_TOTALIZER: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rstSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (stateIdx < VM_MAX_STATE_SLOTS) {
@@ -2317,8 +2246,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SCAN_INFO: {
-                nextPc = pc + 20U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t tckSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t ethSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stnSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2339,8 +2266,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SET_INFO: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rtcSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t stnSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t errSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2371,8 +2296,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SYSTEM_CMD: {
-                nextPc = pc + 16U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t argSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t errSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t stateIdx = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2443,8 +2366,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_IO_PWM: {
-                nextPc = pc + 12U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t frqSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t dtySlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 if (p_vm->hal.pwm_set != NULL) {
@@ -2456,8 +2377,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_STEPPER_COIL: {
-                nextPc = pc + 36U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t runSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t tgtSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t spdSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2488,8 +2407,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_STEPPER_SD: {
-                nextPc = pc + 32U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t runSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t tgtSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t spdSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2519,8 +2436,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_SERVO_PWM: {
-                nextPc = pc + 32U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t posSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t spdSlot  = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t actSlot  = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2569,8 +2484,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_ENCODER: {
-                nextPc = pc + 20U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rstSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t velSlot = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t pinA    = read_u16_le(&p_vm->imageBuf[pc + 12U]);
@@ -2586,8 +2499,6 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 break;
             }
             case VM_OP_TACHOMETER: {
-                nextPc = pc + 24U;
-                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t rstSlot    = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t hzSlot     = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint16_t cntSlot    = read_u16_le(&p_vm->imageBuf[pc + 12U]);
