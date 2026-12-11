@@ -13,6 +13,7 @@
 // a foreign web page cannot post to the PLC without a CORS preflight (which is never granted).
 
 #include "http_server.h"
+#include "num_fmt.h"
 #include "iwdg.h"
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
@@ -285,11 +286,11 @@ static void queue_job(HttpConn_t *p_c, HttpJob_t job)
 static void respond(HttpConn_t *p_c, const char *p_status, const char *p_type,
                     const char *p_extra, const void *p_data, uint32_t lenBytes)
 {
-    int n = snprintf(p_c->hdr, sizeof(p_c->hdr),
-                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n%s"
-                     "Cache-Control: no-cache\r\nConnection: %s\r\n\r\n",
-                     p_status, p_type, (unsigned long)lenBytes, p_extra,
-                     p_c->closeAfter ? "close" : "keep-alive");
+    int n = NUM_Snprintf(p_c->hdr, sizeof(p_c->hdr),
+                         "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\n%s"
+                         "Cache-Control: no-cache\r\nConnection: %s\r\n\r\n",
+                         p_status, p_type, (unsigned long)lenBytes, p_extra,
+                         p_c->closeAfter ? "close" : "keep-alive");
     p_c->hdrLen      = (n > 0 && n < (int)sizeof(p_c->hdr)) ? (uint16_t)n : 0U;
     p_c->hdrSent     = 0U;
     p_c->p_tx        = (const uint8_t *)p_data;
@@ -502,7 +503,7 @@ static void parse_header_line(HttpConn_t *p_c)
 {
     const char *p_val;
     if ((p_val = header_value(p_c->line, "Content-Length")) != NULL) {
-        p_c->contentLen = (uint32_t)strtoul(p_val, NULL, 10);
+        p_c->contentLen = NUM_ParseU32(p_val);
     } else if ((p_val = header_value(p_c->line, "X-Hmi-Pin")) != NULL) {
         strncpy(p_c->pin, p_val, sizeof(p_c->pin) - 1U);   /* over-long values never match */
         p_c->pin[sizeof(p_c->pin) - 1U] = '\0';

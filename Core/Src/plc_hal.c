@@ -1211,6 +1211,13 @@ static uint32_t hal_rng_next(void)
     return rnd;
 }
 
+/* lwIP's LWIP_RAND() (DNS ids, DHCP xid, mDNS/IGMP delays) calls rand(). newlib's rand() lazily
+ * mallocs its state and links malloc + assert + fiprintf; the hardware RNG is already running. */
+int rand(void)
+{
+    return (int)(hal_rng_next() & 0x7FFFFFFFU);
+}
+
 static void eeprom_lock(void)
 {
     if (g_plc_hal_eepromMutex != NULL && osKernelGetState() == osKernelRunning) {

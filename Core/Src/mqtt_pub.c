@@ -89,10 +89,10 @@ static const char *kind_prefix(uint8_t kind)
 static void build_row_topic(char *p_out, size_t cap, const ProtMqttMapEntry_t *e)
 {
     if (e->name[0] != '\0') {
-        (void)snprintf(p_out, cap, "%s/%s", g_mqtt_prefix, e->name);
+        (void)NUM_Snprintf(p_out, cap, "%s/%s", g_mqtt_prefix, e->name);
     } else {
-        (void)snprintf(p_out, cap, "%s/%s%u", g_mqtt_prefix, kind_prefix(e->targetKind),
-                       (unsigned)e->targetIdx);
+        (void)NUM_Snprintf(p_out, cap, "%s/%s%u", g_mqtt_prefix, kind_prefix(e->targetKind),
+                           (unsigned)e->targetIdx);
     }
 }
 
@@ -107,18 +107,18 @@ static void build_topics(const char *p_unit)
         base[--n] = '\0';
     }
     if (n > 0U) {
-        (void)snprintf(g_mqtt_prefix, sizeof(g_mqtt_prefix), "%s/%s", base, p_unit);
+        (void)NUM_Snprintf(g_mqtt_prefix, sizeof(g_mqtt_prefix), "%s/%s", base, p_unit);
     } else {
-        (void)snprintf(g_mqtt_prefix, sizeof(g_mqtt_prefix), "%s", p_unit);
+        (void)NUM_Snprintf(g_mqtt_prefix, sizeof(g_mqtt_prefix), "%s", p_unit);
     }
-    (void)snprintf(g_mqtt_statusTopic, sizeof(g_mqtt_statusTopic), "%s/status", g_mqtt_prefix);
+    (void)NUM_Snprintf(g_mqtt_statusTopic, sizeof(g_mqtt_statusTopic), "%s/status", g_mqtt_prefix);
 
     if (g_mqtt_act.clientId[0] != '\0') {
-        (void)snprintf(g_mqtt_clientId, sizeof(g_mqtt_clientId), "%s", g_mqtt_act.clientId);
+        (void)NUM_Snprintf(g_mqtt_clientId, sizeof(g_mqtt_clientId), "%s", g_mqtt_act.clientId);
     } else {
         /* Unit names default to "duinos": append the MAC tail so two PLCs don't evict each other. */
-        (void)snprintf(g_mqtt_clientId, sizeof(g_mqtt_clientId), "%s-%02x%02x%02x", p_unit,
-                       gnetif.hwaddr[3], gnetif.hwaddr[4], gnetif.hwaddr[5]);
+        (void)NUM_Snprintf(g_mqtt_clientId, sizeof(g_mqtt_clientId), "%s-%02x%02x%02x", p_unit,
+                           gnetif.hwaddr[3], gnetif.hwaddr[4], gnetif.hwaddr[5]);
     }
 }
 

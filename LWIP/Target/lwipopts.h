@@ -154,6 +154,12 @@
 #define MQTT_OUTPUT_RINGBUF_SIZE        1024
 #define MQTT_REQ_MAX_IN_FLIGHT          8
 #define MQTT_VAR_HEADER_BUFFER_LEN      64   /* receive side: CONNACK/PINGRESP only */
+
+/* lwIP's internal LWIP_ASSERT checks printf'd their message to a stdout that goes nowhere
+ * (_write has no sink) and then carried on, so they had no effect at run time while their
+ * ~270 call sites and message strings cost flash. LWIP_ERROR checks (bad-argument handling)
+ * are unaffected. */
+#define LWIP_NOASSERT
 /* USER CODE END 1 */
 
 #ifdef __cplusplus

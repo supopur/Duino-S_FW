@@ -81,8 +81,8 @@ static void parse_http_url(RestSlot_t *p_slot)
     char *p_colon = strchr(p_slot->host, ':');
     if (p_colon != NULL) {
         *p_colon = '\0';
-        long parsedPort = strtol(p_colon + 1, NULL, 10);
-        if (parsedPort >= 1L && parsedPort <= 65535L) {
+        uint32_t parsedPort = NUM_ParseU32(p_colon + 1);
+        if (parsedPort >= 1U && parsedPort <= 65535U) {
             p_slot->port = (uint16_t)parsedPort;
         }
     }
@@ -103,7 +103,7 @@ static bool parse_json_float(const char *p_body, const char *p_key, float *p_out
     const char *p_search = p_body;
     if (p_key != NULL && p_key[0] != '\0') {
         char pattern[REST_MAX_KEY_LEN + 4U];
-        snprintf(pattern, sizeof(pattern), "\"%s\"", p_key);
+        NUM_Snprintf(pattern, sizeof(pattern), "\"%s\"", p_key);
         const char *p_found = strstr(p_body, pattern);
         if (p_found == NULL) {
             return false;
@@ -127,7 +127,8 @@ static void parse_http_response(RestSlot_t *p_slot)
     if (strncmp(p_slot->rxBuf, "HTTP/", 5U) == 0) {
         const char *p_sp = strchr(p_slot->rxBuf, ' ');
         if (p_sp != NULL) {
-            status = (int32_t)strtol(p_sp + 1, NULL, 10);
+            uint32_t parsed = NUM_ParseU32(p_sp + 1);
+            status = (parsed > (uint32_t)INT32_MAX) ? INT32_MAX : (int32_t)parsed;
         }
     }
     p_slot->lastStatus = status;
@@ -217,17 +218,17 @@ static err_t rest_tcp_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
         }
         char body[128];
         if (p_slot->jsonKey[0] != '\0') {
-            snprintf(body, sizeof(body), "{\"%s\":%s}", p_slot->jsonKey, num);
+            NUM_Snprintf(body, sizeof(body), "{\"%s\":%s}", p_slot->jsonKey, num);
         } else {
-            snprintf(body, sizeof(body), "%s", num);
+            NUM_Snprintf(body, sizeof(body), "%s", num);
         }
-        len = snprintf(txBuf, sizeof(txBuf),
-                       "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n%s",
-                       p_slot->path, p_slot->host, (unsigned)strlen(body), body);
+        len = NUM_Snprintf(txBuf, sizeof(txBuf),
+                           "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n%s",
+                           p_slot->path, p_slot->host, (unsigned)strlen(body), body);
     } else {
-        len = snprintf(txBuf, sizeof(txBuf),
-                       "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-                       p_slot->path, p_slot->host);
+        len = NUM_Snprintf(txBuf, sizeof(txBuf),
+                           "GET %s HTTP/1.1\r\nHost: %s\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+                           p_slot->path, p_slot->host);
     }
 
     if (len <= 0 || len >= (int)sizeof(txBuf) ||

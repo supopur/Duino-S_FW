@@ -1,6 +1,7 @@
 // Number <-> text helpers using only integer and single-precision math (see num_fmt.h).
 
 #include "num_fmt.h"
+#include <stdarg.h>
 #include <string.h>
 
 static const uint32_t kPow10u[7] = {1U, 10U, 100U, 1000U, 10000U, 100000U, 1000000U};
@@ -211,4 +212,129 @@ bool NUM_ParseFloat(const char *p_str, float *p_out, const char **p_end)
         *p_end = p;
     }
     return true;
+}
+
+uint32_t NUM_ParseU32(const char *p_str)
+{
+    while (*p_str == ' ' || *p_str == '\t') {
+        p_str++;
+    }
+    if (*p_str == '-') {
+        return UINT32_MAX;
+    }
+    if (*p_str == '+') {
+        p_str++;
+    }
+    uint32_t v = 0U;
+    while (*p_str >= '0' && *p_str <= '9') {
+        uint32_t d = (uint32_t)(*p_str - '0');
+        if (v > (UINT32_MAX - d) / 10U) {
+            return UINT32_MAX;
+        }
+        v = (v * 10U) + d;
+        p_str++;
+    }
+    return v;
+}
+
+static size_t fmt_u32(char *p_buf, uint32_t v, uint32_t base)
+{
+    char   rev[10];
+    size_t n = 0U;
+    do {
+        uint32_t d = v % base;
+        rev[n++] = (char)((d < 10U) ? ('0' + d) : ('a' + d - 10U));
+        v /= base;
+    } while (v != 0U);
+    for (size_t i = 0U; i < n; i++) {
+        p_buf[i] = rev[n - 1U - i];
+    }
+    return n;
+}
+
+int NUM_Snprintf(char *p_out, size_t cap, const char *p_fmt, ...)
+{
+    va_list ap;
+    size_t  n = 0U;
+    va_start(ap, p_fmt);
+
+#define NUM_PUT(c) do { if ((n + 1U) < cap) { p_out[n] = (c); } n++; } while (0)
+
+    for (const char *p_f = p_fmt; *p_f != '\0'; p_f++) {
+        if (*p_f != '%') {
+            NUM_PUT(*p_f);
+            continue;
+        }
+        p_f++;
+        char   pad   = ' ';
+        size_t width = 0U;
+        bool   isLong = false;
+        if (*p_f == '0') {
+            pad = '0';
+            p_f++;
+        }
+        while (*p_f >= '0' && *p_f <= '9') {
+            width = (width * 10U) + (size_t)(*p_f - '0');
+            p_f++;
+        }
+        if (*p_f == 'l') {
+            isLong = true;
+            p_f++;
+        }
+
+        char        tmp[NUM_FMT_I32_MAX_CHARS + 1U];
+        const char *p_s = tmp;
+        size_t      len = 0U;
+        switch (*p_f) {
+            case 's':
+                p_s = va_arg(ap, const char *);
+                if (p_s == NULL) {
+                    p_s = "(null)";
+                }
+                len = strlen(p_s);
+                break;
+            case 'd': {
+                long v = isLong ? va_arg(ap, long) : (long)va_arg(ap, int);
+                len = NUM_FormatI32(tmp, (int32_t)v);
+                break;
+            }
+            case 'u':
+            case 'x': {
+                unsigned long v = isLong ? va_arg(ap, unsigned long) : (unsigned long)va_arg(ap, unsigned int);
+                len = fmt_u32(tmp, (uint32_t)v, (*p_f == 'u') ? 10U : 16U);
+                break;
+            }
+            case '%':
+                tmp[0] = '%';
+                len = 1U;
+                break;
+            case '\0':
+                p_f--;              /* lone trailing '%': stop at the terminator next turn */
+                break;
+            default:                /* unsupported conversion: emit it verbatim, consume nothing */
+                tmp[0] = '%';
+                tmp[1] = *p_f;
+                len = 2U;
+                break;
+        }
+        if (pad == '0' && len > 0U && p_s[0] == '-') {     /* sign goes before zero padding */
+            NUM_PUT('-');
+            p_s++;
+            len--;
+            width = (width > 0U) ? (width - 1U) : 0U;
+        }
+        for (; width > len; width--) {
+            NUM_PUT(pad);
+        }
+        for (size_t i = 0U; i < len; i++) {
+            NUM_PUT(p_s[i]);
+        }
+    }
+#undef NUM_PUT
+
+    if (cap > 0U) {
+        p_out[(n < cap) ? n : (cap - 1U)] = '\0';
+    }
+    va_end(ap);
+    return (int)n;
 }
