@@ -1,4 +1,4 @@
-// Non-blocking DMA-backed driver for Bosch BME280/BMP280 I2C sensors (0x76, 0x77).
+// Cached, polled driver for Bosch BME280/BMP280 I2C sensors (0x76, 0x77).
 
 #include "bme280.h"
 #include <string.h>
@@ -51,7 +51,6 @@ typedef struct {
 } Bme280Slot_t;
 
 static Bme280Slot_t    g_bme280_slots[BME280_MAX_SENSORS];
-static volatile int8_t g_bme280_activeDmaIdx = -1;
 
 static int8_t addr_to_idx(uint8_t addr7Bit)
 {
@@ -120,12 +119,6 @@ static void compensate_raw(Bme280Slot_t *p_slot, const uint8_t *p_raw)
 void BME280_ResetAll(void)
 {
     memset(g_bme280_slots, 0, sizeof(g_bme280_slots));
-    g_bme280_activeDmaIdx = -1;
-}
-
-bool BME280_IsDmaBusy(void)
-{
-    return g_bme280_activeDmaIdx >= 0;
 }
 
 bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
@@ -141,7 +134,7 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
 
     uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
     uint8_t chipId = 0U;
-    if (HAL_I2C_Mem_Read(p_hi2c, addr8Bit, BME280_REG_CHIP_ID, I2C_MEMADD_SIZE_8BIT, &chipId, 1U, 10U) != HAL_OK) {
+    if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_CHIP_ID, I2C_LITE_MEMADD_8BIT, &chipId, 1U, 10U) != HAL_OK) {
         p_slot->ok = false;
         return false;
     }
@@ -152,7 +145,7 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
     p_slot->hasHumidity = (chipId == BME280_CHIP_ID);
 
     uint8_t c1[26] = {0};
-    if (HAL_I2C_Mem_Read(p_hi2c, addr8Bit, BME280_REG_DIG_T1, I2C_MEMADD_SIZE_8BIT, c1, 26U, 15U) != HAL_OK) {
+    if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_DIG_T1, I2C_LITE_MEMADD_8BIT, c1, 26U, 15U) != HAL_OK) {
         p_slot->ok = false;
         return false;
     }
@@ -172,7 +165,7 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
 
     if (p_slot->hasHumidity) {
         uint8_t c2[7] = {0};
-        if (HAL_I2C_Mem_Read(p_hi2c, addr8Bit, BME280_REG_DIG_H2, I2C_MEMADD_SIZE_8BIT, c2, 7U, 15U) != HAL_OK) {
+        if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_DIG_H2, I2C_LITE_MEMADD_8BIT, c2, 7U, 15U) != HAL_OK) {
             p_slot->ok = false;
             return false;
         }
@@ -183,13 +176,13 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
         p_slot->calib.dig_H6 = (int8_t)c2[6];
 
         uint8_t ctrlHum = 0x01U; // osrs_h = x1
-        HAL_I2C_Mem_Write(p_hi2c, addr8Bit, BME280_REG_CTRL_HUM, I2C_MEMADD_SIZE_8BIT, &ctrlHum, 1U, 10U);
+        I2C_Lite_MemWrite(p_hi2c, addr8Bit, BME280_REG_CTRL_HUM, I2C_LITE_MEMADD_8BIT, &ctrlHum, 1U, 10U);
     }
 
     uint8_t cfg = 0x20U;      // t_sb = 125ms, filter off
     uint8_t ctrlMeas = 0x27U; // osrs_t=x1, osrs_p=x1, normal mode
-    HAL_I2C_Mem_Write(p_hi2c, addr8Bit, BME280_REG_CONFIG, I2C_MEMADD_SIZE_8BIT, &cfg, 1U, 10U);
-    if (HAL_I2C_Mem_Write(p_hi2c, addr8Bit, BME280_REG_CTRL_MEAS, I2C_MEMADD_SIZE_8BIT, &ctrlMeas, 1U, 10U) != HAL_OK) {
+    I2C_Lite_MemWrite(p_hi2c, addr8Bit, BME280_REG_CONFIG, I2C_LITE_MEMADD_8BIT, &cfg, 1U, 10U);
+    if (I2C_Lite_MemWrite(p_hi2c, addr8Bit, BME280_REG_CTRL_MEAS, I2C_LITE_MEMADD_8BIT, &ctrlMeas, 1U, 10U) != HAL_OK) {
         p_slot->ok = false;
         return false;
     }
@@ -200,7 +193,7 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
     return true;
 }
 
-bool BME280_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
+bool BME280_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
                                  float *p_tempC, float *p_humPct, float *p_pressHpa, bool *p_ok)
 {
     int8_t idx = addr_to_idx(addr7Bit);
@@ -214,21 +207,19 @@ bool BME280_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, ui
 
     Bme280Slot_t *p_slot = &g_bme280_slots[idx];
     if (!p_slot->initialized) {
-        if ((nowMs - p_slot->lastRetryMs) >= 1000U &&
-            HAL_I2C_GetState(p_hi2c) == HAL_I2C_STATE_READY && g_bme280_activeDmaIdx < 0) {
+        if ((nowMs - p_slot->lastRetryMs) >= 1000U) {
             p_slot->lastRetryMs = nowMs;
             BME280_EnsureInit(p_hi2c, addr7Bit);
         }
     } else if ((nowMs - p_slot->lastPollMs) >= BME280_POLL_PERIOD_MS) {
-        if (g_bme280_activeDmaIdx < 0 && HAL_I2C_GetState(p_hi2c) == HAL_I2C_STATE_READY) {
-            uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
-            p_slot->lastPollMs = nowMs;
-            g_bme280_activeDmaIdx = idx;
-            if (HAL_I2C_Mem_Read_DMA(p_hi2c, addr8Bit, BME280_REG_DATA_START, I2C_MEMADD_SIZE_8BIT,
-                                     p_slot->rxBuf, 8U) != HAL_OK) {
-                g_bme280_activeDmaIdx = -1;
-                p_slot->ok = false;
-            }
+        uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
+        p_slot->lastPollMs = nowMs;
+        if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_DATA_START, I2C_LITE_MEMADD_8BIT,
+                             p_slot->rxBuf, 8U, 10U) == HAL_OK) {
+            compensate_raw(p_slot, p_slot->rxBuf);
+            p_slot->ok = true;
+        } else {
+            p_slot->ok = false;
         }
     }
 
@@ -265,29 +256,8 @@ void BME280_PollAll(I2C_HandleTypeDef *p_hi2c, uint32_t nowMs)
     }
     for (uint8_t i = 0U; i < BME280_MAX_SENSORS; i++) {
         if (g_bme280_slots[i].active) {
-            BME280_ReadCachedOrStartDma(p_hi2c, (uint8_t)(BME280_BASE_ADDR_7BIT + i), nowMs, NULL, NULL, NULL, NULL);
+            BME280_ReadCachedOrPoll(p_hi2c, (uint8_t)(BME280_BASE_ADDR_7BIT + i), nowMs, NULL, NULL, NULL, NULL);
         }
     }
 }
 
-void BME280_OnI2cRxCplt(I2C_HandleTypeDef *p_hi2c)
-{
-    (void)p_hi2c;
-    int8_t idx = g_bme280_activeDmaIdx;
-    if (idx >= 0 && idx < (int8_t)BME280_MAX_SENSORS) {
-        Bme280Slot_t *p_slot = &g_bme280_slots[idx];
-        compensate_raw(p_slot, p_slot->rxBuf);
-        p_slot->ok = true;
-    }
-    g_bme280_activeDmaIdx = -1;
-}
-
-void BME280_OnI2cError(I2C_HandleTypeDef *p_hi2c)
-{
-    (void)p_hi2c;
-    int8_t idx = g_bme280_activeDmaIdx;
-    if (idx >= 0 && idx < (int8_t)BME280_MAX_SENSORS) {
-        g_bme280_slots[idx].ok = false;
-    }
-    g_bme280_activeDmaIdx = -1;
-}

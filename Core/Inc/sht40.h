@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #include "stm32f4xx_hal.h"
+#include "i2c_lite.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -19,11 +20,8 @@ extern "C" {
 void SHT40_ResetAll(void);
 bool SHT40_GetCached(uint8_t addr7Bit, float *p_tempC, float *p_humPct, bool *p_ok);
 void SHT40_PollAll(I2C_HandleTypeDef *p_hi2c, uint32_t nowMs);
-bool SHT40_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
+bool SHT40_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
                                 float *p_tempC, float *p_humPct, bool *p_ok);
-bool SHT40_IsDmaBusy(void);
-void SHT40_OnI2cRxCplt(I2C_HandleTypeDef *p_hi2c);
-void SHT40_OnI2cError(I2C_HandleTypeDef *p_hi2c);
 
 #ifdef __cplusplus
 }

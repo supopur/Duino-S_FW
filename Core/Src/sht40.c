@@ -1,4 +1,4 @@
-// Non-blocking DMA-backed driver for Sensirion SHT40 I2C temperature/humidity sensors (0x44, 0x45).
+// Cached, polled driver for Sensirion SHT40 I2C temperature/humidity sensors (0x44, 0x45).
 
 #include "sht40.h"
 #include <string.h>
@@ -23,7 +23,6 @@ typedef struct {
 } Sht40Slot_t;
 
 static Sht40Slot_t     g_sht40_slots[SHT40_MAX_SENSORS];
-static volatile int8_t g_sht40_activeDmaIdx = -1;
 
 static int8_t addr_to_idx(uint8_t addr7Bit)
 {
@@ -49,18 +48,29 @@ static uint8_t sht40_crc8(const uint8_t *p_data, uint8_t len)
     return crc;
 }
 
+// Checks both CRCs and converts a 6-byte measurement. False on a CRC mismatch.
+static bool decode_measurement(Sht40Slot_t *p_slot)
+{
+    const uint8_t *p_rx = p_slot->rxBuf;
+    if (sht40_crc8(&p_rx[0], 2U) != p_rx[2] || sht40_crc8(&p_rx[3], 2U) != p_rx[5]) {
+        return false;
+    }
+    uint16_t rawT  = (uint16_t)(((uint16_t)p_rx[0] << 8U) | p_rx[1]);
+    uint16_t rawRH = (uint16_t)(((uint16_t)p_rx[3] << 8U) | p_rx[4]);
+    p_slot->tempC  = -45.0f + 175.0f * ((float)rawT / 65535.0f);
+    float rh       = -6.0f + 125.0f * ((float)rawRH / 65535.0f);
+    if (rh < 0.0f)   { rh = 0.0f; }
+    if (rh > 100.0f) { rh = 100.0f; }
+    p_slot->humPct = rh;
+    return true;
+}
+
 void SHT40_ResetAll(void)
 {
     memset(g_sht40_slots, 0, sizeof(g_sht40_slots));
-    g_sht40_activeDmaIdx = -1;
 }
 
-bool SHT40_IsDmaBusy(void)
-{
-    return g_sht40_activeDmaIdx >= 0;
-}
-
-bool SHT40_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
+bool SHT40_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
                                 float *p_tempC, float *p_humPct, bool *p_ok)
 {
     int8_t idx = addr_to_idx(addr7Bit);
@@ -75,26 +85,22 @@ bool SHT40_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uin
     uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
 
     if (p_slot->state == SHT40_STATE_IDLE) {
-        if ((nowMs - p_slot->lastActionMs) >= SHT40_POLL_PERIOD_MS &&
-            g_sht40_activeDmaIdx < 0 && HAL_I2C_GetState(p_hi2c) == HAL_I2C_STATE_READY) {
+        if ((nowMs - p_slot->lastActionMs) >= SHT40_POLL_PERIOD_MS) {
             p_slot->txCmd = SHT40_CMD_MEAS_HIGH;
             p_slot->lastActionMs = nowMs;
-            if (HAL_I2C_Master_Transmit_IT(p_hi2c, addr8Bit, &p_slot->txCmd, 1U) == HAL_OK) {
+            if (I2C_Lite_Transmit(p_hi2c, addr8Bit, &p_slot->txCmd, 1U, 10U) == HAL_OK) {
                 p_slot->state = SHT40_STATE_WAIT_MEAS;
             } else {
                 p_slot->ok = false;
             }
         }
     } else if (p_slot->state == SHT40_STATE_WAIT_MEAS) {
-        if ((nowMs - p_slot->lastActionMs) >= SHT40_MEAS_DELAY_MS &&
-            g_sht40_activeDmaIdx < 0 && HAL_I2C_GetState(p_hi2c) == HAL_I2C_STATE_READY) {
+        if ((nowMs - p_slot->lastActionMs) >= SHT40_MEAS_DELAY_MS) {
             p_slot->state = SHT40_STATE_IDLE;
             p_slot->lastActionMs = nowMs;
-            g_sht40_activeDmaIdx = idx;
-            if (HAL_I2C_Master_Receive_DMA(p_hi2c, addr8Bit, p_slot->rxBuf, 6U) != HAL_OK) {
-                g_sht40_activeDmaIdx = -1;
-                p_slot->ok = false;
-            }
+            /* A NACK here means the measurement is not ready or the sensor is gone. */
+            p_slot->ok = (I2C_Lite_Receive(p_hi2c, addr8Bit, p_slot->rxBuf, 6U, 10U) == HAL_OK) &&
+                         decode_measurement(p_slot);
         }
     }
 
@@ -128,41 +134,8 @@ void SHT40_PollAll(I2C_HandleTypeDef *p_hi2c, uint32_t nowMs)
     }
     for (uint8_t i = 0U; i < SHT40_MAX_SENSORS; i++) {
         if (g_sht40_slots[i].active) {
-            SHT40_ReadCachedOrStartDma(p_hi2c, (uint8_t)(SHT40_BASE_ADDR_7BIT + i), nowMs, NULL, NULL, NULL);
+            SHT40_ReadCachedOrPoll(p_hi2c, (uint8_t)(SHT40_BASE_ADDR_7BIT + i), nowMs, NULL, NULL, NULL);
         }
     }
 }
 
-void SHT40_OnI2cRxCplt(I2C_HandleTypeDef *p_hi2c)
-{
-    (void)p_hi2c;
-    int8_t idx = g_sht40_activeDmaIdx;
-    if (idx >= 0 && idx < (int8_t)SHT40_MAX_SENSORS) {
-        Sht40Slot_t *p_slot = &g_sht40_slots[idx];
-        if (sht40_crc8(&p_slot->rxBuf[0], 2U) == p_slot->rxBuf[2] &&
-            sht40_crc8(&p_slot->rxBuf[3], 2U) == p_slot->rxBuf[5]) {
-            uint16_t rawT  = (uint16_t)(((uint16_t)p_slot->rxBuf[0] << 8U) | p_slot->rxBuf[1]);
-            uint16_t rawRH = (uint16_t)(((uint16_t)p_slot->rxBuf[3] << 8U) | p_slot->rxBuf[4]);
-            p_slot->tempC  = -45.0f + 175.0f * ((float)rawT / 65535.0f);
-            float rh       = -6.0f + 125.0f * ((float)rawRH / 65535.0f);
-            if (rh < 0.0f)   { rh = 0.0f; }
-            if (rh > 100.0f) { rh = 100.0f; }
-            p_slot->humPct = rh;
-            p_slot->ok     = true;
-        } else {
-            p_slot->ok = false;
-        }
-    }
-    g_sht40_activeDmaIdx = -1;
-}
-
-void SHT40_OnI2cError(I2C_HandleTypeDef *p_hi2c)
-{
-    (void)p_hi2c;
-    int8_t idx = g_sht40_activeDmaIdx;
-    if (idx >= 0 && idx < (int8_t)SHT40_MAX_SENSORS) {
-        g_sht40_slots[idx].ok = false;
-        g_sht40_slots[idx].state = SHT40_STATE_IDLE;
-    }
-    g_sht40_activeDmaIdx = -1;
-}

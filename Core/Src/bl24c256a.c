@@ -1,6 +1,7 @@
-// STM32 HAL driver implementation for BL24C256A-SFRC 32 KB I2C EEPROM.
+// Driver for the BL24C256A-SFRC 32 KB I2C EEPROM (polled, via i2c_lite).
 
 #include "bl24c256a.h"
+#include "i2c_lite.h"
 #include <string.h>
 
 #if defined(__has_include)
@@ -56,7 +57,7 @@ Bl24c256aStatus_t BL24C256A_WaitReady(const Bl24c256aDev_t *p_dev, uint32_t time
 
     uint32_t startTick_ms = HAL_GetTick();
     for (;;) {
-        if (HAL_I2C_IsDeviceReady(p_dev->p_hi2c, p_dev->devAddr8Bit, 1U, BL24C256A_POLL_TIMEOUT_MS) == HAL_OK) {
+        if (I2C_Lite_IsDeviceReady(p_dev->p_hi2c, p_dev->devAddr8Bit, BL24C256A_POLL_TIMEOUT_MS) == HAL_OK) {
             return BL24C256A_OK;
         }
         if ((HAL_GetTick() - startTick_ms) >= timeout_ms) {
@@ -71,11 +72,11 @@ static Bl24c256aStatus_t write_chunk_with_retry(const Bl24c256aDev_t *p_dev,
                                               const uint8_t *p_data,
                                               uint16_t chunkLen)
 {
-    if (HAL_I2C_Mem_Write(p_dev->p_hi2c,
+    if (I2C_Lite_MemWrite(p_dev->p_hi2c,
                           p_dev->devAddr8Bit,
                           memAddr,
-                          I2C_MEMADD_SIZE_16BIT,
-                          (uint8_t *)(uintptr_t)p_data,
+                          I2C_LITE_MEMADD_16BIT,
+                          p_data,
                           chunkLen,
                           p_dev->i2cTimeout_ms) == HAL_OK) {
         return BL24C256A_OK;
@@ -87,11 +88,11 @@ static Bl24c256aStatus_t write_chunk_with_retry(const Bl24c256aDev_t *p_dev,
         return status;
     }
 
-    if (HAL_I2C_Mem_Write(p_dev->p_hi2c,
+    if (I2C_Lite_MemWrite(p_dev->p_hi2c,
                           p_dev->devAddr8Bit,
                           memAddr,
-                          I2C_MEMADD_SIZE_16BIT,
-                          (uint8_t *)(uintptr_t)p_data,
+                          I2C_LITE_MEMADD_16BIT,
+                          p_data,
                           chunkLen,
                           p_dev->i2cTimeout_ms) != HAL_OK) {
         return BL24C256A_ERR_I2C;
@@ -124,18 +125,18 @@ Bl24c256aStatus_t BL24C256A_Read(const Bl24c256aDev_t *p_dev, uint16_t memAddr, 
         uint16_t chunkLen  = (uint16_t)((remaining < BL24C256A_PAGE_SIZE) ? remaining : BL24C256A_PAGE_SIZE);
         uint16_t curAddr   = (uint16_t)(memAddr + offset);
 
-        if (HAL_I2C_Mem_Read(p_dev->p_hi2c,
+        if (I2C_Lite_MemRead(p_dev->p_hi2c,
                              p_dev->devAddr8Bit,
                              curAddr,
-                             I2C_MEMADD_SIZE_16BIT,
+                             I2C_LITE_MEMADD_16BIT,
                              &p_buf[offset],
                              chunkLen,
                              p_dev->i2cTimeout_ms) != HAL_OK) {
             delay_1ms();
-            if (HAL_I2C_Mem_Read(p_dev->p_hi2c,
+            if (I2C_Lite_MemRead(p_dev->p_hi2c,
                                  p_dev->devAddr8Bit,
                                  curAddr,
-                                 I2C_MEMADD_SIZE_16BIT,
+                                 I2C_LITE_MEMADD_16BIT,
                                  &p_buf[offset],
                                  chunkLen,
                                  p_dev->i2cTimeout_ms) != HAL_OK) {
@@ -249,10 +250,10 @@ Bl24c256aStatus_t BL24C256A_Fill(const Bl24c256aDev_t *p_dev, uint16_t memAddr, 
             return status;
         }
 
-        if (HAL_I2C_Mem_Write(p_dev->p_hi2c,
+        if (I2C_Lite_MemWrite(p_dev->p_hi2c,
                               p_dev->devAddr8Bit,
                               curAddr,
-                              I2C_MEMADD_SIZE_16BIT,
+                              I2C_LITE_MEMADD_16BIT,
                               pageBuf,
                               chunkLen,
                               p_dev->i2cTimeout_ms) != HAL_OK) {

@@ -61,6 +61,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/ds18b20.c
     Core/Src/http_server.c
     Core/Src/hw_tim7.c
+    Core/Src/i2c_lite.c
     Core/Src/mara_vm.c
     Core/Src/mara_prot.c
     Core/Src/mdns.c

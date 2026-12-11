@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #include "stm32f4xx_hal.h"
+#include "i2c_lite.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -25,19 +26,14 @@ bool TMP75_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit);
 // Return cached temperature (deg C) immediately and register the sensor address for background polling.
 bool TMP75_GetCached(uint8_t addr7Bit, float *p_tempC, bool *p_ok);
 
-// Background I2C1 DMA poller (called from commIoTask).
+// Background I2C1 poller (called from commIoTask with the I2C bus mutex held).
 void TMP75_PollAll(I2C_HandleTypeDef *p_hi2c, uint32_t nowMs);
 
-// Return cached temperature (deg C) and trigger a background DMA read if due and I2C1 is idle.
-bool TMP75_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
+// Return cached temperature (deg C); reads the sensor (blocking, ~0.5 ms) when a poll is due.
+bool TMP75_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
                                 float *p_tempC, bool *p_ok);
 
-// Check whether a TMP75 DMA transfer is currently active on the I2C bus.
-bool TMP75_IsDmaBusy(void);
 
-// HAL I2C DMA completion & error hooks (called from HAL_I2C_MemRxCpltCallback / ErrorCallback).
-void TMP75_OnI2cRxCplt(I2C_HandleTypeDef *p_hi2c);
-void TMP75_OnI2cError(I2C_HandleTypeDef *p_hi2c);
 
 #ifdef __cplusplus
 }

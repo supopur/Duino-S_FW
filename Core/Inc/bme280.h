@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 #include "stm32f4xx_hal.h"
+#include "i2c_lite.h"
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -20,11 +21,8 @@ void BME280_ResetAll(void);
 bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit);
 bool BME280_GetCached(uint8_t addr7Bit, float *p_tempC, float *p_humPct, float *p_pressHpa, bool *p_ok);
 void BME280_PollAll(I2C_HandleTypeDef *p_hi2c, uint32_t nowMs);
-bool BME280_ReadCachedOrStartDma(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
+bool BME280_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_t nowMs,
                                  float *p_tempC, float *p_humPct, float *p_pressHpa, bool *p_ok);
-bool BME280_IsDmaBusy(void);
-void BME280_OnI2cRxCplt(I2C_HandleTypeDef *p_hi2c);
-void BME280_OnI2cError(I2C_HandleTypeDef *p_hi2c);
 
 #ifdef __cplusplus
 }

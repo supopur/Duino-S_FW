@@ -1216,40 +1216,6 @@ static void eeprom_lock(void)
     if (g_plc_hal_eepromMutex != NULL && osKernelGetState() == osKernelRunning) {
         osMutexAcquire(g_plc_hal_eepromMutex, osWaitForever);
     }
-    uint32_t startMs = HAL_GetTick();
-    while ((TMP75_IsDmaBusy() || BME280_IsDmaBusy() || SHT40_IsDmaBusy()) && (HAL_GetTick() - startMs) < 10U) {
-        if (osKernelGetState() == osKernelRunning) {
-            osDelay(1);
-        }
-    }
-}
-
-void HAL_I2C_MemRxCpltCallback(I2C_HandleTypeDef *hi2c)
-{
-    if (hi2c->Instance == I2C1) {
-        if (TMP75_IsDmaBusy()) {
-            TMP75_OnI2cRxCplt(hi2c);
-        }
-        if (BME280_IsDmaBusy()) {
-            BME280_OnI2cRxCplt(hi2c);
-        }
-    }
-}
-
-void HAL_I2C_MasterRxCpltCallback(I2C_HandleTypeDef *hi2c)
-{
-    if (hi2c->Instance == I2C1 && SHT40_IsDmaBusy()) {
-        SHT40_OnI2cRxCplt(hi2c);
-    }
-}
-
-void HAL_I2C_ErrorCallback(I2C_HandleTypeDef *hi2c)
-{
-    if (hi2c->Instance == I2C1) {
-        if (TMP75_IsDmaBusy())  { TMP75_OnI2cError(hi2c); }
-        if (BME280_IsDmaBusy()) { BME280_OnI2cError(hi2c); }
-        if (SHT40_IsDmaBusy())  { SHT40_OnI2cError(hi2c); }
-    }
 }
 
 static void eeprom_unlock(void)
