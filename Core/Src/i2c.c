@@ -141,6 +141,15 @@ void HAL_I2C_MspInit(I2C_HandleTypeDef* i2cHandle)
     }
     __HAL_LINKDMA(i2cHandle, hdmarx, hdma_i2c1_rx);
 
+    /* I2C1 has no TX DMA, but the HAL's error path (I2C_ITError) reads hdmatx->State
+     * without a NULL check whenever DMAEN is set. A NACK during an RX DMA read (the SHT40
+     * NACKs while it is still measuring) then jumped through the vector table at 0x0 into
+     * Default_Handler and hung the PLC. A never-started handle in READY state makes the
+     * HAL take its RX abort path and call HAL_I2C_ErrorCallback as intended. */
+    static DMA_HandleTypeDef s_i2c1TxDmaIdle;
+    s_i2c1TxDmaIdle.State = HAL_DMA_STATE_READY;
+    i2cHandle->hdmatx = &s_i2c1TxDmaIdle;
+
     HAL_NVIC_SetPriority(DMA1_Stream0_IRQn, 6, 0);
     HAL_NVIC_EnableIRQ(DMA1_Stream0_IRQn);
     HAL_NVIC_SetPriority(I2C1_EV_IRQn, 6, 0);
