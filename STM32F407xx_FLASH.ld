@@ -153,15 +153,13 @@ SECTIONS
     . = ALIGN(4);
   } >FLASH
 
-  _siccmram = LOADADDR(.ccmram);
-
-  /* CCM-RAM section
+  /* CCM-RAM section: NOLOAD, zero-filled by Reset_Handler.
   *
   * IMPORTANT NOTE!
-  * If initialized variables will be placed in this section,
-  * the startup code needs to be modified to copy the init-values.
+  * Only zero-initialised variables may go here. Without NOLOAD the linker stored a
+  * ~60 KB block of zeros in flash for it, which startup never even copied.
   */
-  .ccmram :
+  .ccmram (NOLOAD) :
   {
     . = ALIGN(4);
     _sccmram = .;       /* create a global symbol at ccmram start */
@@ -170,7 +168,7 @@ SECTIONS
 
     . = ALIGN(4);
     _eccmram = .;       /* create a global symbol at ccmram end */
-  } >CCMRAM AT> FLASH
+  } >CCMRAM
 
   /* used by the startup to initialize data */
   _sidata = LOADADDR(.data);

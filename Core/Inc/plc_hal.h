@@ -20,12 +20,16 @@ extern "C" {
 #define PLC_HAL_EEPROM_IMG_ADDR     0x0020U
 #define PLC_HAL_EEPROM_RET_ADDR     0x7020U
 #define PLC_HAL_EEPROM_RET_HDR_ADDR 0x7220U
+#define PLC_HAL_EEPROM_MQTT_CFG_ADDR 0x7300U   /* PlcEepromMqttConfig_t, 204 B */
+#define PLC_HAL_EEPROM_MQTT_MAP_ADDR 0x7400U   /* PlcEepromMqttMap_t, 1036 B (ends 0x780C) */
 #define PLC_HAL_EEPROM_MBMAP_ADDR   0x7C00U
 #define PLC_HAL_EEPROM_CFG_ADDR     0x7F80U
 #define PLC_HAL_EEPROM_MAGIC        0x4D464C45U
 #define PLC_HAL_EEPROM_CFG_MAGIC    0x55434647U
 #define PLC_HAL_EEPROM_MBMAP_MAGIC  0x4D424D50U
 #define PLC_HAL_EEPROM_RET_MAGIC    0x52455431U
+#define PLC_HAL_EEPROM_MQTT_CFG_MAGIC 0x4D514346U
+#define PLC_HAL_EEPROM_MQTT_MAP_MAGIC 0x4D514D50U
 
 // Sync persisted USB/ETH connection mode from EEPROM on cold power-up (call right after MX_I2C1_Init).
 void PLC_HAL_SyncCommModeFromEeprom(void);

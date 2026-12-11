@@ -15,6 +15,7 @@
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
 #include "main.h"
+#include "mqtt_pub.h"
 #include "rest_client.h"
 #include "rng.h"
 #include "rtc.h"
@@ -90,6 +91,20 @@ typedef struct {
     uint8_t              reserved[3];
     ProtModbusMapEntry_t entries[PROT_MAX_MODBUS_MAP_ENTRIES];
 } PlcEepromModbusMap_t;
+
+typedef struct {
+    uint32_t         magic;
+    uint32_t         crc32;
+    ProtMqttConfig_t config;
+} PlcEepromMqttConfig_t;
+
+typedef struct {
+    uint32_t           magic;
+    uint32_t           crc32;
+    uint8_t            count;
+    uint8_t            reserved[3];
+    ProtMqttMapEntry_t entries[PROT_MAX_MQTT_MAP_ENTRIES];
+} PlcEepromMqttMap_t;
 
 extern volatile uint16_t plc_adc_raw[PLC_ADC_COUNT];
 
@@ -173,6 +188,12 @@ static bool              g_plc_hal_netCfgPending = false;
 static uint32_t          g_plc_hal_netCfgApplyTickMs = 0U;
 
 static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec);
+
+static ProtMqttConfig_t   g_plc_hal_mqttCfg;
+static PlcEepromMqttMap_t g_plc_hal_mqttMapStage;      /* page staging + EEPROM image */
+static uint8_t            g_plc_hal_mqttMapTotal = 0U;
+static uint8_t            g_plc_hal_mqttMapNext  = 0U;
+static bool               g_plc_hal_mqttMapStaging = false;
 
 typedef struct {
     volatile uint8_t  active;
@@ -461,7 +482,9 @@ void PLC_HAL_MotionTimerIsr(void)
             continue;
         }
 
-        uint32_t inc = (uint32_t)((ax->curSpeedHz / (float)PLC_MOTION_ISR_HZ) * 4294967296.0);
+        /* Phase increment in 1/2^32 of a step per tick. Float-only: the old double literal
+         * pulled software double multiply into this 20 kHz ISR. */
+        uint32_t inc = (uint32_t)(ax->curSpeedHz * (4294967296.0f / (float)PLC_MOTION_ISR_HZ));
         uint32_t prevAcc = ax->phaseAcc;
         ax->phaseAcc = prevAcc + inc;
         if (ax->phaseAcc < prevAcc) {
@@ -1057,10 +1080,11 @@ static uint8_t hal_pwm_set(uint16_t channel, uint8_t modeFlags, float freqHz, fl
     /* Recompute PSC and ARR only when frequency actually changes (ARPE = 1 prevents glitches) */
     if (bankIdx < 0 || fabsf(g_plc_hal_timFreqHz[bankIdx] - freqHz) > (freqHz * 0.0005f + 0.01f)) {
         uint32_t clkHz = tim_clock_hz(p_htim);
-        double rawTicks = (double)clkHz / (double)freqHz;
-        if (rawTicks < 2.0) { rawTicks = 2.0; }
-        if (rawTicks > (65536.0 * 65535.0)) { rawTicks = 65536.0 * 65535.0; }
-        uint64_t totalTicks = (uint64_t)llround(rawTicks);
+        /* Float keeps ~6e-8 relative error, far below the crystal's tolerance. */
+        float rawTicks = (float)clkHz / freqHz;
+        if (rawTicks < 2.0f) { rawTicks = 2.0f; }
+        if (rawTicks > (65536.0f * 65535.0f)) { rawTicks = 65536.0f * 65535.0f; }
+        uint64_t totalTicks = (uint64_t)(rawTicks + 0.5f);
         /* Keep periodTicks <= 65535 so ARR <= 65534 and ARR+1 (100% duty) never overflows 16-bit CCR */
         uint32_t psc = (uint32_t)((totalTicks - 1ULL) / 65535ULL);
         if (psc > 65535U) { psc = 65535U; }
@@ -2468,16 +2492,8 @@ static void ensure_eeprom_ready(void)
 
 static uint32_t modbus_map_crc32(const PlcEepromModbusMap_t *p_rec)
 {
-    const uint8_t *p_bytes = (const uint8_t *)&p_rec->count;
-    size_t len = sizeof(PlcEepromModbusMap_t) - offsetof(PlcEepromModbusMap_t, count);
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0U; i < len; i++) {
-        crc ^= p_bytes[i];
-        for (uint8_t b = 0U; b < 8U; b++) {
-            crc = (crc & 1U) ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
-        }
-    }
-    return ~crc;
+    return VM_CalcCrc32((const uint8_t *)&p_rec->count,
+                        (uint32_t)(sizeof(PlcEepromModbusMap_t) - offsetof(PlcEepromModbusMap_t, count)));
 }
 
 static void load_modbus_map_from_eeprom(void)
@@ -2540,18 +2556,261 @@ static bool hal_modbus_map_set(const ProtModbusMapEntry_t *p_entries, uint8_t co
     return (st == BL24C256A_OK);
 }
 
-static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec)
+/* ------------------------------------------------------------------ MQTT publisher config */
+
+static uint32_t crc32_bytes(const void *p_data, size_t lenBytes)
 {
-    const uint8_t *p_bytes = (const uint8_t *)&p_rec->config;
-    size_t len = sizeof(p_rec->config) + sizeof(p_rec->password);
-    uint32_t crc = 0xFFFFFFFFU;
-    for (size_t i = 0U; i < len; i++) {
-        crc ^= p_bytes[i];
-        for (uint8_t b = 0U; b < 8U; b++) {
-            crc = (crc & 1U) ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
+    return VM_CalcCrc32((const uint8_t *)p_data, (uint32_t)lenBytes);
+}
+
+// Terminate a fixed text field and zero everything after the terminator, so records compare equal.
+// When topicSafe, MQTT wildcards and control characters become '_'.
+static void norm_text_field(char *p_field, size_t fieldBytes, bool topicSafe)
+{
+    p_field[fieldBytes - 1U] = '\0';
+    size_t n = strlen(p_field);
+    if (topicSafe) {
+        for (size_t i = 0U; i < n; i++) {
+            char c = p_field[i];
+            if (c == '+' || c == '#' || (uint8_t)c < 0x20U || (uint8_t)c >= 0x7FU) {
+                p_field[i] = '_';
+            }
         }
     }
-    return ~crc;
+    memset(&p_field[n], 0, fieldBytes - n);
+}
+
+static void normalize_mqtt_config(ProtMqttConfig_t *p_cfg)
+{
+    norm_text_field(p_cfg->brokerHost, sizeof(p_cfg->brokerHost), false);
+    norm_text_field(p_cfg->clientId,   sizeof(p_cfg->clientId),   true);
+    norm_text_field(p_cfg->username,   sizeof(p_cfg->username),   false);
+    norm_text_field(p_cfg->password,   sizeof(p_cfg->password),   false);
+    norm_text_field(p_cfg->baseTopic,  sizeof(p_cfg->baseTopic),  true);
+    p_cfg->enabled = (p_cfg->enabled != 0U) ? 1U : 0U;
+    if (p_cfg->trigger > (uint8_t)PROT_MQTT_TRIGGER_BOTH) {
+        p_cfg->trigger = (uint8_t)PROT_MQTT_TRIGGER_BOTH;
+    }
+    if (p_cfg->brokerPort == 0U) {
+        p_cfg->brokerPort = 1883U;
+    }
+    if (p_cfg->intervalMs < 100U) {
+        p_cfg->intervalMs = 100U;
+    } else if (p_cfg->intervalMs > 86400000U) {
+        p_cfg->intervalMs = 86400000U;
+    }
+}
+
+static void set_default_mqtt_config(void)
+{
+    memset(&g_plc_hal_mqttCfg, 0, sizeof(g_plc_hal_mqttCfg));
+    g_plc_hal_mqttCfg.enabled      = 0U;
+    g_plc_hal_mqttCfg.trigger      = (uint8_t)PROT_MQTT_TRIGGER_BOTH;
+    g_plc_hal_mqttCfg.brokerPort   = 1883U;
+    g_plc_hal_mqttCfg.intervalMs   = 5000U;
+    g_plc_hal_mqttCfg.keepAliveSec = 60U;
+    g_plc_hal_mqttCfg.minGapMs     = 200U;
+    strncpy(g_plc_hal_mqttCfg.baseTopic, "plc", sizeof(g_plc_hal_mqttCfg.baseTopic) - 1U);
+}
+
+static bool mqtt_target_valid(uint8_t kind, uint16_t idx)
+{
+    switch (kind) {
+        case PROT_MB_TARGET_DI:
+        case PROT_MB_TARGET_DO:       return idx < PLC_DIO_MAX_INDEX && kDioMap[idx].p_port != NULL;
+        case PROT_MB_TARGET_AI:       return idx < PLC_ADC_COUNT;
+        case PROT_MB_TARGET_AO:       return idx < PLC_DAC_COUNT;
+        case PROT_MB_TARGET_VM_BOOL:  return idx < VM_MAX_BOOL_SLOTS;
+        case PROT_MB_TARGET_VM_INT:   return idx < VM_MAX_INT_SLOTS;
+        case PROT_MB_TARGET_VM_FLOAT: return idx < VM_MAX_FLOAT_SLOTS;
+        default:                      return false;
+    }
+}
+
+// Runs on the lwIP tcpip thread: plain reads only (never ensure_dio_mode, which would flip a pin).
+static bool hal_mqtt_read_value(uint8_t kind, uint16_t idx, MqttPubValue_t *p_out)
+{
+    if (p_out == NULL || !mqtt_target_valid(kind, idx)) {
+        return false;
+    }
+    p_out->isFloat = false;
+    p_out->i       = 0;
+    p_out->f       = 0.0f;
+    switch (kind) {
+        case PROT_MB_TARGET_DI:
+        case PROT_MB_TARGET_DO:
+            p_out->i = ((kDioMap[idx].p_port->IDR & kDioMap[idx].pin) != 0U) ? 1 : 0;
+            return true;
+        case PROT_MB_TARGET_AI:
+            p_out->i = (int32_t)plc_adc_raw[idx];
+            return true;
+        case PROT_MB_TARGET_AO:
+            p_out->i = (int32_t)HAL_DAC_GetValue(&hdac, (idx == 0U) ? DAC_CHANNEL_1 : DAC_CHANNEL_2);
+            return true;
+        case PROT_MB_TARGET_VM_BOOL:
+            p_out->i = (g_plc_hal_vm.boolRam[idx] != 0U) ? 1 : 0;
+            return true;
+        case PROT_MB_TARGET_VM_INT:
+            p_out->i = g_plc_hal_vm.intRam[idx];
+            return true;
+        case PROT_MB_TARGET_VM_FLOAT:
+            p_out->isFloat = true;
+            p_out->f       = g_plc_hal_vm.floatRam[idx];
+            return true;
+        default:
+            return false;
+    }
+}
+
+static void load_mqtt_from_eeprom(void)
+{
+    if (!g_plc_hal_eepromReady) {
+        return;
+    }
+    PlcEepromMqttConfig_t cfgRec;
+    eeprom_lock();
+    Bl24c256aStatus_t st = BL24C256A_READ_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_CFG_ADDR, &cfgRec);
+    eeprom_unlock();
+    if (st == BL24C256A_OK && cfgRec.magic == PLC_HAL_EEPROM_MQTT_CFG_MAGIC &&
+        cfgRec.crc32 == crc32_bytes(&cfgRec.config, sizeof(cfgRec.config))) {
+        g_plc_hal_mqttCfg = cfgRec.config;
+        normalize_mqtt_config(&g_plc_hal_mqttCfg);
+    }
+    memset(&cfgRec, 0, sizeof(cfgRec));
+
+    PlcEepromMqttMap_t *p_rec = &g_plc_hal_mqttMapStage;
+    eeprom_lock();
+    st = BL24C256A_READ_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec);
+    eeprom_unlock();
+    if (st == BL24C256A_OK && p_rec->magic == PLC_HAL_EEPROM_MQTT_MAP_MAGIC &&
+        p_rec->count <= PROT_MAX_MQTT_MAP_ENTRIES &&
+        p_rec->crc32 == crc32_bytes(&p_rec->count, sizeof(*p_rec) - offsetof(PlcEepromMqttMap_t, count))) {
+        MQTT_Pub_SetMap(p_rec->entries, p_rec->count);
+    }
+}
+
+static bool hal_mqtt_config_get(ProtMqttConfig_t *p_outCfg, ProtMqttStatus_t *p_outStatus)
+{
+    if (p_outCfg != NULL) {
+        *p_outCfg = g_plc_hal_mqttCfg;
+    }
+    if (p_outStatus != NULL) {
+        MQTT_Pub_GetStatus(p_outStatus);
+        if (!PLC_HAL_IsEthMode() && g_plc_hal_mqttCfg.enabled != 0U) {
+            p_outStatus->state = (uint8_t)PROT_MQTT_STATE_NO_NETWORK;   /* USB mode: no Ethernet */
+        }
+    }
+    return true;
+}
+
+static bool hal_mqtt_config_set(const ProtMqttConfig_t *p_cfg, bool keepPassword)
+{
+    if (p_cfg == NULL) {
+        return false;
+    }
+    ProtMqttConfig_t cfg = *p_cfg;
+    if (keepPassword) {
+        memcpy(cfg.password, g_plc_hal_mqttCfg.password, sizeof(cfg.password));
+    }
+    normalize_mqtt_config(&cfg);
+    g_plc_hal_mqttCfg = cfg;
+    MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);
+
+    bool ok = true;
+    if (g_plc_hal_eepromReady) {
+        PlcEepromMqttConfig_t rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.magic  = PLC_HAL_EEPROM_MQTT_CFG_MAGIC;
+        rec.config = cfg;
+        rec.crc32  = crc32_bytes(&rec.config, sizeof(rec.config));
+        eeprom_lock();
+        Bl24c256aStatus_t st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_CFG_ADDR, &rec);
+        if (st != BL24C256A_OK) {
+            recover_i2c1();
+            st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_CFG_ADDR, &rec);
+        }
+        eeprom_unlock();
+        memset(&rec, 0, sizeof(rec));
+        ok = (st == BL24C256A_OK);
+    }
+    memset(&cfg, 0, sizeof(cfg));
+    return ok;
+}
+
+static const ProtMqttMapEntry_t *hal_mqtt_map_get(uint8_t *p_outCount)
+{
+    return MQTT_Pub_GetMap(p_outCount);
+}
+
+static bool hal_mqtt_map_set_page(uint8_t total, uint8_t offset, const ProtMqttMapEntry_t *p_entries,
+                                  uint8_t count, bool *p_committed)
+{
+    *p_committed = false;
+    if (total > PROT_MAX_MQTT_MAP_ENTRIES || ((uint16_t)offset + count) > total ||
+        (count > 0U && p_entries == NULL)) {
+        return false;
+    }
+    if (offset == 0U) {
+        g_plc_hal_mqttMapStaging = true;
+        g_plc_hal_mqttMapTotal   = total;
+        g_plc_hal_mqttMapNext    = 0U;
+    } else if (!g_plc_hal_mqttMapStaging || total != g_plc_hal_mqttMapTotal ||
+               offset != g_plc_hal_mqttMapNext) {
+        g_plc_hal_mqttMapStaging = false;
+        return false;
+    }
+
+    PlcEepromMqttMap_t *p_rec = &g_plc_hal_mqttMapStage;
+    for (uint8_t i = 0U; i < count; i++) {
+        ProtMqttMapEntry_t e = p_entries[i];
+        if (!mqtt_target_valid(e.targetKind, e.targetIdx)) {
+            g_plc_hal_mqttMapStaging = false;
+            return false;
+        }
+        bool isBool = (e.targetKind == PROT_MB_TARGET_DI || e.targetKind == PROT_MB_TARGET_DO ||
+                       e.targetKind == PROT_MB_TARGET_VM_BOOL);
+        e.flags &= PROT_MQTT_ROW_RETAIN;
+        if (e.decimals > 6U) {
+            e.decimals = 6U;
+        }
+        if (isBool || !(e.deadband > 0.0f) || isinf(e.deadband)) {
+            e.deadband = 0.0f;      /* also clears negative and NaN */
+        }
+        norm_text_field(e.name, sizeof(e.name), true);
+        p_rec->entries[offset + i] = e;
+    }
+    g_plc_hal_mqttMapNext = (uint8_t)(offset + count);
+    if (g_plc_hal_mqttMapNext < total) {
+        return true;
+    }
+
+    /* Last page: apply and persist. */
+    g_plc_hal_mqttMapStaging = false;
+    *p_committed = true;
+    p_rec->magic = PLC_HAL_EEPROM_MQTT_MAP_MAGIC;
+    p_rec->count = total;
+    memset(p_rec->reserved, 0, sizeof(p_rec->reserved));
+    memset(&p_rec->entries[total], 0, (size_t)(PROT_MAX_MQTT_MAP_ENTRIES - total) * sizeof(ProtMqttMapEntry_t));
+    p_rec->crc32 = crc32_bytes(&p_rec->count, sizeof(*p_rec) - offsetof(PlcEepromMqttMap_t, count));
+    MQTT_Pub_SetMap(p_rec->entries, total);
+
+    if (!g_plc_hal_eepromReady) {
+        return true;
+    }
+    eeprom_lock();
+    Bl24c256aStatus_t st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec);
+    if (st != BL24C256A_OK) {
+        recover_i2c1();
+        st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec);
+    }
+    eeprom_unlock();
+    return (st == BL24C256A_OK);
+}
+
+static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec)
+{
+    return VM_CalcCrc32((const uint8_t *)&p_rec->config,
+                        (uint32_t)(sizeof(p_rec->config) + sizeof(p_rec->password)));
 }
 
 static void set_default_unit_config(void)
@@ -2690,6 +2949,7 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     SNTP_Client_Configure(g_plc_hal_unitConfig.ntpEnabled != 0U,
                           g_plc_hal_unitConfig.ntpServer,
                           hal_rtc_set_unix_sec);
+    MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);   /* unit name is in topics */
 
     if (g_plc_hal_eepromReady) {
         PlcEepromUnitConfig_t rec;
@@ -2854,12 +3114,17 @@ bool PLC_HAL_Init(void)
         return false;
     }
 
+    MQTT_Pub_Init(hal_mqtt_read_value);
+    set_default_mqtt_config();
+
     ensure_eeprom_ready();
     if (g_plc_hal_eepromReady) {
         load_saved_program_from_eeprom();
         load_modbus_map_from_eeprom();
+        load_mqtt_from_eeprom();
         retentive_load_from_eeprom();
     }
+    MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);
 
     bool ethMode = PLC_HAL_IsEthMode();
     if (ethMode) {
@@ -2888,7 +3153,11 @@ bool PLC_HAL_Init(void)
         .p_password        = g_plc_hal_password,
         .unit_config_saved = hal_unit_config_saved,
         .modbus_map_get    = hal_modbus_map_get,
-        .modbus_map_set    = hal_modbus_map_set
+        .modbus_map_set    = hal_modbus_map_set,
+        .mqtt_config_get   = hal_mqtt_config_get,
+        .mqtt_config_set   = hal_mqtt_config_set,
+        .mqtt_map_get      = hal_mqtt_map_get,
+        .mqtt_map_set_page = hal_mqtt_map_set_page
     };
 
     bool ok = PROT_Init(&g_plc_hal_prot, &g_plc_hal_vm, &transport);
@@ -3110,6 +3379,7 @@ void PLC_HAL_StepCommIo(void)
 
     if (PLC_HAL_IsEthMode()) {
         SNTP_Client_Poll(nowMs);
+        MQTT_Pub_Poll(nowMs);
     }
 
     retentive_flush_one_dirty();

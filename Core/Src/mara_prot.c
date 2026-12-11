@@ -609,6 +609,162 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
     }
 }
 
+static void copy_cstr_field(char *p_dst, const uint8_t *p_src, size_t fieldBytes)
+{
+    memcpy(p_dst, p_src, fieldBytes);
+    p_dst[fieldBytes - 1U] = '\0';
+}
+
+static void handle_mqtt_config_get(ProtInstance_t *p_prot, uint16_t seqId)
+{
+    if (p_prot->transport.mqtt_config_get == NULL) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_GET, PROT_STATUS_ERR_OPCODE, 0U);
+        return;
+    }
+    ProtMqttConfig_t cfg;
+    ProtMqttStatus_t st;
+    memset(&cfg, 0, sizeof(cfg));
+    memset(&st, 0, sizeof(st));
+    if (!p_prot->transport.mqtt_config_get(&cfg, &st)) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_GET, PROT_STATUS_ERR_STORAGE, 0U);
+        return;
+    }
+    uint8_t *p_out = &p_prot->txBuf[PROT_HEADER_BYTES];
+    memset(p_out, 0, PROT_MQTT_CONFIG_GET_BYTES);
+    p_out[0] = cfg.enabled;
+    p_out[1] = cfg.trigger;
+    write_u16_le(&p_out[2], cfg.brokerPort);
+    write_u32_le(&p_out[4], cfg.intervalMs);
+    write_u16_le(&p_out[8], cfg.keepAliveSec);
+    write_u16_le(&p_out[10], cfg.minGapMs);
+    p_out[12] = (cfg.password[0] != '\0') ? PROT_MQTT_FLAG_HAS_PASSWORD : 0U;  /* never sent back */
+    p_out[13] = st.state;
+    p_out[14] = (uint8_t)st.lastError;
+    write_u32_le(&p_out[16], st.publishCount);
+    memcpy(&p_out[20],  cfg.brokerHost, PROT_MQTT_HOST_BYTES);
+    memcpy(&p_out[68],  cfg.clientId,   PROT_MQTT_CLIENT_ID_BYTES);
+    memcpy(&p_out[92],  cfg.username,   PROT_MQTT_USER_BYTES);
+    memcpy(&p_out[124], cfg.baseTopic,  PROT_MQTT_TOPIC_BYTES);
+    memset(&cfg, 0, sizeof(cfg));
+    send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_GET, PROT_STATUS_OK, PROT_MQTT_CONFIG_GET_BYTES);
+}
+
+static void handle_mqtt_config_set(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p_req, uint16_t reqLen)
+{
+    if (p_prot->transport.mqtt_config_set == NULL) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_SET, PROT_STATUS_ERR_OPCODE, 0U);
+        return;
+    }
+    if (reqLen < PROT_MQTT_CONFIG_SET_BYTES || p_req[1] > (uint8_t)PROT_MQTT_TRIGGER_BOTH) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_SET, PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+    ProtMqttConfig_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.enabled      = p_req[0] ? 1U : 0U;
+    cfg.trigger      = p_req[1];
+    cfg.brokerPort   = read_u16_le(&p_req[2]);
+    cfg.intervalMs   = read_u32_le(&p_req[4]);
+    cfg.keepAliveSec = read_u16_le(&p_req[8]);
+    cfg.minGapMs     = read_u16_le(&p_req[10]);
+    bool keepPw      = ((p_req[12] & PROT_MQTT_FLAG_KEEP_PASSWORD) != 0U);
+    copy_cstr_field(cfg.brokerHost, &p_req[20],  PROT_MQTT_HOST_BYTES);
+    copy_cstr_field(cfg.clientId,   &p_req[68],  PROT_MQTT_CLIENT_ID_BYTES);
+    copy_cstr_field(cfg.username,   &p_req[92],  PROT_MQTT_USER_BYTES);
+    copy_cstr_field(cfg.baseTopic,  &p_req[124], PROT_MQTT_TOPIC_BYTES);
+    copy_cstr_field(cfg.password,   &p_req[172], PROT_MQTT_PASS_BYTES);
+
+    bool ok = p_prot->transport.mqtt_config_set(&cfg, keepPw);
+    memset(&cfg, 0, sizeof(cfg));
+    if (ok) {
+        p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_SET, PROT_STATUS_OK, 1U);
+    } else {
+        send_response(p_prot, seqId, PROT_OP_MQTT_CONFIG_SET, PROT_STATUS_ERR_STORAGE, 0U);
+    }
+}
+
+static void handle_mqtt_map_get(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p_req, uint16_t reqLen)
+{
+    if (p_prot->transport.mqtt_map_get == NULL) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_GET, PROT_STATUS_ERR_OPCODE, 0U);
+        return;
+    }
+    uint8_t total = 0U;
+    const ProtMqttMapEntry_t *p_map = p_prot->transport.mqtt_map_get(&total);
+    if (p_map == NULL || total > PROT_MAX_MQTT_MAP_ENTRIES) {
+        total = 0U;
+    }
+    uint8_t offset = (reqLen >= 1U) ? p_req[0] : 0U;
+    if (offset > total) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_GET, PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+    uint8_t n = (uint8_t)(total - offset);
+    if (n > PROT_MQTT_MAP_PAGE_ENTRIES) {
+        n = PROT_MQTT_MAP_PAGE_ENTRIES;
+    }
+    uint8_t *p_out = &p_prot->txBuf[PROT_HEADER_BYTES];
+    p_out[0] = total;
+    p_out[1] = offset;
+    p_out[2] = n;
+    for (uint8_t i = 0U; i < n; i++) {
+        const ProtMqttMapEntry_t *e = &p_map[offset + i];
+        uint8_t *p_e = &p_out[3U + ((uint16_t)i * PROT_MQTT_MAP_ENTRY_BYTES)];
+        uint32_t dbBits;
+        memcpy(&dbBits, &e->deadband, sizeof(dbBits));
+        p_e[0] = e->targetKind;
+        p_e[1] = e->flags;
+        write_u16_le(&p_e[2], e->targetIdx);
+        write_u32_le(&p_e[4], dbBits);
+        p_e[8] = e->decimals;
+        memcpy(&p_e[9], e->name, PROT_MQTT_NAME_BYTES);
+    }
+    send_response(p_prot, seqId, PROT_OP_MQTT_MAP_GET, PROT_STATUS_OK,
+                  (uint16_t)(3U + ((uint16_t)n * PROT_MQTT_MAP_ENTRY_BYTES)));
+}
+
+static void handle_mqtt_map_set(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p_req, uint16_t reqLen)
+{
+    if (p_prot->transport.mqtt_map_set_page == NULL) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_SET, PROT_STATUS_ERR_OPCODE, 0U);
+        return;
+    }
+    if (reqLen < 3U) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_SET, PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+    uint8_t total  = p_req[0];
+    uint8_t offset = p_req[1];
+    uint8_t n      = p_req[2];
+    if (total > PROT_MAX_MQTT_MAP_ENTRIES || n > PROT_MQTT_MAP_PAGE_ENTRIES ||
+        (uint16_t)offset + n > total ||
+        reqLen < (uint16_t)(3U + ((uint16_t)n * PROT_MQTT_MAP_ENTRY_BYTES))) {
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_SET, PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+    ProtMqttMapEntry_t entries[PROT_MQTT_MAP_PAGE_ENTRIES];
+    for (uint8_t i = 0U; i < n; i++) {
+        const uint8_t *p_e = &p_req[3U + ((uint16_t)i * PROT_MQTT_MAP_ENTRY_BYTES)];
+        uint32_t dbBits = read_u32_le(&p_e[4]);
+        entries[i].targetKind = p_e[0];
+        entries[i].flags      = p_e[1];
+        entries[i].targetIdx  = read_u16_le(&p_e[2]);
+        memcpy(&entries[i].deadband, &dbBits, sizeof(dbBits));
+        entries[i].decimals   = p_e[8];
+        copy_cstr_field(entries[i].name, &p_e[9], PROT_MQTT_NAME_BYTES);
+    }
+    bool committed = false;
+    if (!p_prot->transport.mqtt_map_set_page(total, offset, entries, n, &committed)) {
+        /* committed: map applied in RAM but the EEPROM write failed */
+        send_response(p_prot, seqId, PROT_OP_MQTT_MAP_SET,
+                      committed ? PROT_STATUS_ERR_STORAGE : PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+    p_prot->txBuf[PROT_HEADER_BYTES] = committed ? 1U : 0U;
+    send_response(p_prot, seqId, PROT_OP_MQTT_MAP_SET, PROT_STATUS_OK, 1U);
+}
+
 static void dispatch_frame(ProtInstance_t *p_prot)
 {
     uint8_t        verFlags   = p_prot->rxBuf[2];
@@ -766,6 +922,10 @@ static void dispatch_frame(ProtInstance_t *p_prot)
             }
             break;
         }
+        case PROT_OP_MQTT_CONFIG_GET:  handle_mqtt_config_get(p_prot, seqId); break;
+        case PROT_OP_MQTT_CONFIG_SET:  handle_mqtt_config_set(p_prot, seqId, p_payload, payloadLen); break;
+        case PROT_OP_MQTT_MAP_GET:     handle_mqtt_map_get(p_prot, seqId, p_payload, payloadLen); break;
+        case PROT_OP_MQTT_MAP_SET:     handle_mqtt_map_set(p_prot, seqId, p_payload, payloadLen); break;
         case PROT_OP_FW_ENTER_ROM_DFU: {
             if (payloadLen >= 4U && read_u32_le(p_payload) == PROT_DFU_MAGIC && p_prot->transport.enter_dfu != NULL) {
                 p_prot->txBuf[PROT_HEADER_BYTES] = 1U;

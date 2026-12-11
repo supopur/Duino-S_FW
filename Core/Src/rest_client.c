@@ -1,12 +1,14 @@
 // Non-blocking LwIP raw-TCP HTTP/1.1 REST client for RestGet and RestPost VM blocks.
 
 #include "rest_client.h"
+#include "num_fmt.h"
 #include "stm32f4xx_hal.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
 #include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -115,31 +117,7 @@ static bool parse_json_float(const char *p_body, const char *p_key, float *p_out
     while (*p_search != '\0' && (isspace((unsigned char)*p_search) || *p_search == '"')) {
         p_search++;
     }
-    bool neg = false;
-    if (*p_search == '-') { neg = true; p_search++; }
-    else if (*p_search == '+') { p_search++; }
-    double acc = 0.0;
-    bool hasDigit = false;
-    while (*p_search >= '0' && *p_search <= '9') {
-        acc = acc * 10.0 + (double)(*p_search - '0');
-        hasDigit = true;
-        p_search++;
-    }
-    if (*p_search == '.') {
-        p_search++;
-        double scale = 0.1;
-        while (*p_search >= '0' && *p_search <= '9') {
-            acc += (double)(*p_search - '0') * scale;
-            scale *= 0.1;
-            hasDigit = true;
-            p_search++;
-        }
-    }
-    if (!hasDigit) {
-        return false;
-    }
-    *p_out = (float)(neg ? -acc : acc);
-    return true;
+    return NUM_ParseFloat(p_search, p_out, NULL);
 }
 
 static void parse_http_response(RestSlot_t *p_slot)
@@ -230,11 +208,18 @@ static err_t rest_tcp_connected(void *arg, struct tcp_pcb *tpcb, err_t err)
     char txBuf[512];
     int len = 0;
     if (p_slot->isPost) {
+        /* nano printf has no %f: format the number ourselves; NaN/inf are not valid JSON. */
+        char num[NUM_FMT_FLOAT_MAX_CHARS + 1U];
+        if (isfinite(p_slot->txVal)) {
+            num[NUM_FormatFloat(num, p_slot->txVal, 4U)] = '\0';
+        } else {
+            strcpy(num, "null");
+        }
         char body[128];
         if (p_slot->jsonKey[0] != '\0') {
-            snprintf(body, sizeof(body), "{\"%s\":%.4f}", p_slot->jsonKey, (double)p_slot->txVal);
+            snprintf(body, sizeof(body), "{\"%s\":%s}", p_slot->jsonKey, num);
         } else {
-            snprintf(body, sizeof(body), "%.4f", (double)p_slot->txVal);
+            snprintf(body, sizeof(body), "%s", num);
         }
         len = snprintf(txBuf, sizeof(txBuf),
                        "POST %s HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %u\r\nConnection: close\r\n\r\n%s",

@@ -97,6 +97,19 @@ LoopFillZerobss:
   cmp r2, r4
   bcc FillZerobss
 
+/* Zero fill CCM RAM (.ccmram is NOLOAD: it has no flash image). r3 is still 0. */
+  ldr r2, =_sccmram
+  ldr r4, =_eccmram
+  b LoopFillZeroCcm
+
+FillZeroCcm:
+  str  r3, [r2]
+  adds r2, r2, #4
+
+LoopFillZeroCcm:
+  cmp r2, r4
+  bcc FillZeroCcm
+
 /* Call static constructors */
     bl __libc_init_array
 /* Call the application's entry point.*/

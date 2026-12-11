@@ -146,6 +146,14 @@
 #define LWIP_MDNS_RESPONDER             1
 #define MDNS_MAX_SERVICES               1
 #define LWIP_NETBIOS_RESPOND_NAME_QUERY 1
+
+/* MQTT publisher (Core/Src/mqtt_pub.c). The CubeMX block above pins MEMP_NUM_SYS_TIMEOUT
+ * to 8, which the internal timers + mDNS already use up; the MQTT client needs one more. */
+#undef  MEMP_NUM_SYS_TIMEOUT
+#define MEMP_NUM_SYS_TIMEOUT            12
+#define MQTT_OUTPUT_RINGBUF_SIZE        1024
+#define MQTT_REQ_MAX_IN_FLIGHT          8
+#define MQTT_VAR_HEADER_BUFFER_LEN      64   /* receive side: CONNACK/PINGRESP only */
 /* USER CODE END 1 */
 
 #ifdef __cplusplus

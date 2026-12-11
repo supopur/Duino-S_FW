@@ -53,10 +53,13 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/mara_vm.c
     Core/Src/mara_prot.c
     Core/Src/mdns.c
+    Core/Src/mqtt_pub.c
+    Core/Src/num_fmt.c
     Core/Src/netbiosns.c
     Core/Src/plc_hal.c
     Core/Src/rest_client.c
     Core/Src/sht40.c
+    Core/Src/soft_fp.c
     Core/Src/sntp_client.c
     Core/Src/tmp75.c
 )

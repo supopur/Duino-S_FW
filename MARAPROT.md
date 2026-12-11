@@ -187,6 +187,58 @@ Scan a 1-Wire bus on the given DIO pin for DS18B20/1-Wire ROM IDs (up to 8 senso
   - `[0]` `uint8_t count` (`0..8`)
   - `[1..]` `count` consecutive 8-byte ROM addresses
 
+### `0x55` — `PROT_OP_MQTT_CONFIG_GET`
+Read the MQTT publisher settings and its live status. The broker password is never returned.
+- **Request:** Empty (`0` bytes).
+- **Response (`172` bytes):**
+  - `[0]` `uint8_t enabled`
+  - `[1]` `uint8_t trigger`: `0` = interval, `1` = on change, `2` = both
+  - `[2..3]` `uint16_t brokerPort` (default `1883`)
+  - `[4..7]` `uint32_t intervalMs` (`100 .. 86400000`, default `5000`)
+  - `[8..9]` `uint16_t keepAliveSec` (default `60`, `0` = off)
+  - `[10..11]` `uint16_t minGapMs`: minimum time between two on-change publishes of one row (default `200`)
+  - `[12]` `uint8_t flags`: `0x01` = a broker password is stored
+  - `[13]` `uint8_t state`: `0` disabled, `1` no network (or USB mode), `2` resolving DNS, `3` connecting, `4` connected, `5` backoff after a failure
+  - `[14]` `int8_t lastError`: `0`, MQTT CONNACK refusal `1..5` (`4` = bad username/password, `5` = not authorised), or an lwIP `err_t` (negative)
+  - `[15]` reserved
+  - `[16..19]` `uint32_t publishCount` since boot
+  - `[20..67]` `char[48]` broker host name or IPv4
+  - `[68..91]` `char[24]` client ID (empty = `<unitName>-<last 3 MAC bytes in hex>`)
+  - `[92..123]` `char[32]` username (empty = no authentication)
+  - `[124..171]` `char[48]` base topic (default `plc`)
+
+### `0x56` — `PROT_OP_MQTT_CONFIG_SET`
+Save and apply the MQTT publisher settings. The publisher reconnects if anything changed.
+- **Request (`204` bytes):** the `0x55` layout for bytes `0..171` (bytes `13..19` are ignored), then:
+  - `[12]` `uint8_t flags`: `0x02` = keep the stored password and ignore bytes `172..203`
+  - `[172..203]` `char[32]` password
+- **Response (`1` byte):** `[0]` `1`. Status `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed.
+
+### `0x57` — `PROT_OP_MQTT_MAP_GET`
+Read the MQTT publish map (up to `32` rows), at most `15` rows per frame.
+- **Request (`0` or `1` byte):** `[0]` (optional) `uint8_t offset` of the first row
+- **Response (`3 + 32 * n` bytes):**
+  - `[0]` `uint8_t total`, `[1]` `uint8_t offset`, `[2]` `uint8_t n`
+  - `[3..]` `n` rows of `32` bytes each:
+    - `[0]` `uint8_t targetKind` (same kinds as the Modbus map: `0` DI, `1` DO, `2` AI, `3` AO, `4` VM bool, `5` VM int, `6` VM float)
+    - `[1]` `uint8_t flags`: `0x01` = retain
+    - `[2..3]` `uint16_t targetIdx`
+    - `[4..7]` `float32 deadband`: an on-change publish needs `|value − last published| ≥ deadband`; `0` = any change. Ignored for booleans.
+    - `[8]` `uint8_t decimals` (VM float only, `0..6`)
+    - `[9..31]` `char[23]` topic name. The topic is `<baseTopic>/<unitName>/<name>`. When the name is empty, it is `<kind><idx>`, e.g. `di3`, `f12`.
+
+### `0x58` — `PROT_OP_MQTT_MAP_SET`
+Replace the MQTT publish map, sending pages in order from offset `0`. The last page (`offset + n == total`) applies the map and saves it to EEPROM. Send `total = 0, n = 0` to clear it.
+- **Request (`3 + 32 * n` bytes):** `[0]` `uint8_t total` (`0..32`), `[1]` `uint8_t offset`, `[2]` `uint8_t n` (`0..15`), then `n` rows in the `0x57` layout
+- **Response (`1` byte):** `[0]` `1` once the map is committed, `0` while more pages are expected. Status `PROT_STATUS_ERR_PARAM` for an out-of-order page or an invalid target (the upload must restart at offset `0`), `PROT_STATUS_ERR_STORAGE` if the map was applied but not saved.
+
+#### MQTT publishing behaviour
+- MQTT 3.1.1 over plain TCP, QoS 0, Ethernet mode only.
+- `<baseTopic>/<unitName>/status` is retained `online` after each connect. The Last Will (QoS 1, retained) and a clean shutdown set it to `offline`.
+- Values are plain text: booleans `0`/`1`, integers in decimal, floats with the row's `decimals`.
+- Failed connections retry with backoff from 2 s up to 60 s. Every row is republished after a reconnect or a map change.
+- These opcodes are not served by the Web HMI (HTTP) transport.
+
 ### `0xF3` — `PROT_OP_FW_ENTER_ROM_DFU`
 Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF0000`).
 - **Request (`4` bytes):**

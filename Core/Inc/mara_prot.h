@@ -33,6 +33,21 @@ extern "C" {
 #define PROT_UNIT_CONFIG_BYTES     84U
 #define PROT_MAX_MODBUS_MAP_ENTRIES 64U
 
+#define PROT_MQTT_HOST_BYTES        48U
+#define PROT_MQTT_CLIENT_ID_BYTES   24U
+#define PROT_MQTT_USER_BYTES        32U
+#define PROT_MQTT_PASS_BYTES        32U
+#define PROT_MQTT_TOPIC_BYTES       48U
+#define PROT_MQTT_NAME_BYTES        23U
+#define PROT_MAX_MQTT_MAP_ENTRIES   32U
+#define PROT_MQTT_MAP_ENTRY_BYTES   32U   /* wire size of one ProtMqttMapEntry_t */
+#define PROT_MQTT_MAP_PAGE_ENTRIES  15U   /* entries per MQTT_MAP_GET/SET frame (fits 520 B) */
+#define PROT_MQTT_CONFIG_GET_BYTES  172U
+#define PROT_MQTT_CONFIG_SET_BYTES  204U
+#define PROT_MQTT_FLAG_HAS_PASSWORD 0x01U /* GET: a broker password is stored */
+#define PROT_MQTT_FLAG_KEEP_PASSWORD 0x02U /* SET: ignore password field, keep stored one */
+#define PROT_MQTT_ROW_RETAIN        0x01U
+
 typedef enum {
     PROT_MB_TABLE_COIL          = 0,
     PROT_MB_TABLE_DISCRETE      = 1,
@@ -58,6 +73,50 @@ typedef struct {
     uint8_t  flags;
     uint8_t  reserved;
 } ProtModbusMapEntry_t;
+
+typedef enum {
+    PROT_MQTT_TRIGGER_INTERVAL  = 0,   /* every mapped value each intervalMs */
+    PROT_MQTT_TRIGGER_ON_CHANGE = 1,   /* only when a value moves past its deadband */
+    PROT_MQTT_TRIGGER_BOTH      = 2
+} ProtMqttTrigger_t;
+
+typedef enum {
+    PROT_MQTT_STATE_DISABLED   = 0,
+    PROT_MQTT_STATE_NO_NETWORK = 1,
+    PROT_MQTT_STATE_RESOLVING  = 2,
+    PROT_MQTT_STATE_CONNECTING = 3,
+    PROT_MQTT_STATE_CONNECTED  = 4,
+    PROT_MQTT_STATE_BACKOFF    = 5    /* last attempt failed, waiting to retry */
+} ProtMqttState_t;
+
+typedef struct {
+    uint8_t  enabled;
+    uint8_t  trigger;                 /* ProtMqttTrigger_t */
+    uint16_t brokerPort;
+    uint32_t intervalMs;
+    uint16_t keepAliveSec;
+    uint16_t minGapMs;                /* per-row rate limit for on-change publishes */
+    char     brokerHost[PROT_MQTT_HOST_BYTES];
+    char     clientId[PROT_MQTT_CLIENT_ID_BYTES];   /* empty = <unitName>-<MAC tail> */
+    char     username[PROT_MQTT_USER_BYTES];
+    char     password[PROT_MQTT_PASS_BYTES];
+    char     baseTopic[PROT_MQTT_TOPIC_BYTES];       /* topic = <base>/<unitName>/<name> */
+} ProtMqttConfig_t;
+
+typedef struct {
+    uint8_t  state;                   /* ProtMqttState_t */
+    int8_t   lastError;               /* 0 or lwIP err_t / MQTT CONNACK code */
+    uint32_t publishCount;
+} ProtMqttStatus_t;
+
+typedef struct {
+    uint8_t  targetKind;              /* ProtModbusTargetKind_t */
+    uint8_t  flags;                   /* PROT_MQTT_ROW_RETAIN */
+    uint16_t targetIdx;
+    float    deadband;                /* on-change threshold, 0 = any change */
+    uint8_t  decimals;                /* VM_FLOAT only, 0..6 */
+    char     name[PROT_MQTT_NAME_BYTES];
+} ProtMqttMapEntry_t;
 
 typedef enum {
     PROT_RS485_MODE_MARAPROT      = 0,
@@ -118,6 +177,10 @@ typedef enum {
     PROT_OP_UNIT_CONFIG_SET  = 0x52,
     PROT_OP_MODBUS_MAP_GET   = 0x53,
     PROT_OP_MODBUS_MAP_SET   = 0x54,
+    PROT_OP_MQTT_CONFIG_GET  = 0x55,
+    PROT_OP_MQTT_CONFIG_SET  = 0x56,
+    PROT_OP_MQTT_MAP_GET     = 0x57,
+    PROT_OP_MQTT_MAP_SET     = 0x58,
     PROT_OP_FW_ENTER_ROM_DFU = 0xF3
 } ProtOpcode_t;
 
@@ -155,6 +218,14 @@ typedef struct {
     void                (*unit_config_saved)(const ProtUnitConfig_t *p_cfg, const char *p_password);
     uint8_t             (*modbus_map_get)(ProtModbusMapEntry_t *p_outEntries, uint8_t maxEntries);
     bool                (*modbus_map_set)(const ProtModbusMapEntry_t *p_entries, uint8_t count);
+    bool                (*mqtt_config_get)(ProtMqttConfig_t *p_outCfg, ProtMqttStatus_t *p_outStatus);
+    bool                (*mqtt_config_set)(const ProtMqttConfig_t *p_cfg, bool keepPassword);
+    const ProtMqttMapEntry_t *(*mqtt_map_get)(uint8_t *p_outCount);
+    // Pages arrive in order from offset 0; returns false on a bad page or storage error.
+    // *p_committed is set once offset + count == total and the map was applied and saved.
+    bool                (*mqtt_map_set_page)(uint8_t total, uint8_t offset,
+                                             const ProtMqttMapEntry_t *p_entries, uint8_t count,
+                                             bool *p_committed);
 } ProtTransport_t;
 
 typedef struct {
