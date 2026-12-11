@@ -821,7 +821,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
         dt_ms = 1U;
     }
 
-    while ((pc + 8U) <= p_vm->imageSizeBytes) {
+    /* pc < size first: a jump before the image start wraps pc to ~4e9, and "pc + 8 <= size"
+     * would then overflow and pass, executing memory outside imageBuf. */
+    while (pc < p_vm->imageSizeBytes && (p_vm->imageSizeBytes - pc) >= 8U) {
         uint8_t  opcode = p_vm->imageBuf[pc];
         uint8_t  flags  = p_vm->imageBuf[pc + 1U];
         uint16_t enSlot = read_u16_le(&p_vm->imageBuf[pc + 2U]);
