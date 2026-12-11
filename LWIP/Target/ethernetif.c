@@ -30,6 +30,7 @@
 #include <string.h>
 #include "cmsis_os.h"
 #include "lwip/tcpip.h"
+#include "eth_link_wd.h"
 
 /* Within 'USER CODE' section, code will be kept by default at each generation */
 /* USER CODE BEGIN 0 */
@@ -104,7 +105,12 @@ ETH_DMADescTypeDef  DMARxDscrTab[ETH_RX_DESC_CNT]; /* Ethernet Rx DMA Descriptor
 ETH_DMADescTypeDef  DMATxDscrTab[ETH_TX_DESC_CNT]; /* Ethernet Tx DMA Descriptors */
 
 /* USER CODE BEGIN 2 */
-static volatile uint32_t g_eth_rx_frames = 0U;
+static volatile uint32_t g_eth_rx_frames  = 0U;
+static volatile uint32_t g_eth_rx_unicast = 0U;   /* frames to our MAC */
+static volatile uint32_t g_eth_rx_proof   = 0U;   /* ARP/DHCP replies: proof our TX works */
+EthLinkWd_t g_eth_link_wd;                        /* state + stats, readable over SWD */
+volatile uint32_t g_eth_tx_kicks = 0U;           /* stalled TX DMA restarts, readable over SWD */
+static void eth_link_loop(struct netif *netif) __attribute__((noreturn));
 
 static void eth_send_gw_arp_cb(void *arg)
 {
@@ -507,6 +513,9 @@ void ethernetif_input(void* argument)
         if (p != NULL)
         {
           g_eth_rx_frames++;
+          uint8_t kind = EthLinkWd_ClassifyFrame((const uint8_t *)p->payload, p->len);
+          if ((kind & ETH_WD_FRAME_UNICAST) != 0U)  { g_eth_rx_unicast++; }
+          if ((kind & ETH_WD_FRAME_TX_PROOF) != 0U) { g_eth_rx_proof++; }
           if (netif->input( p, netif) != ERR_OK )
           {
             pbuf_free(p);
@@ -817,10 +826,9 @@ void ethernet_link_thread(void* argument)
 
   struct netif *netif = (struct netif *) argument;
 /* USER CODE BEGIN ETH link init */
-  uint32_t link_up_tick_ms   = 0U;
-  uint32_t rx_at_link_up     = 0U;
-  uint8_t  arp_probe_sent    = 0U;
-  uint8_t  was_link_up       = 0U;
+  /* eth_link_loop() (USER CODE 8) replaces the generated loop below, which never runs. */
+  (void)MACConf; (void)PHYLinkState; (void)linkchanged; (void)speed; (void)duplex;
+  eth_link_loop(netif);
 /* USER CODE END ETH link init */
 
   for(;;)
@@ -876,39 +884,6 @@ void ethernet_link_thread(void* argument)
   }
 
 /* USER CODE BEGIN ETH link Thread core code for User BSP */
-  if (netif_is_link_up(netif))
-  {
-    if (!was_link_up)
-    {
-      was_link_up     = 1U;
-      link_up_tick_ms = HAL_GetTick();
-      rx_at_link_up   = g_eth_rx_frames;
-      arp_probe_sent  = 0U;
-    }
-    else if (g_eth_rx_frames == rx_at_link_up)
-    {
-      uint32_t elapsed = HAL_GetTick() - link_up_tick_ms;
-      if (arp_probe_sent == 0U && elapsed >= 150U)
-      {
-        arp_probe_sent = 1U;
-        tcpip_callback(eth_send_gw_arp_cb, netif);
-      }
-      else if (arp_probe_sent == 1U && elapsed >= 500U)
-      {
-        arp_probe_sent = 2U;
-        tcpip_callback(eth_send_gw_arp_cb, netif);
-      }
-      else if (arp_probe_sent == 2U && elapsed >= 1500U)
-      {
-        arp_probe_sent = 3U;
-        tcpip_callback(eth_send_gw_arp_cb, netif);
-      }
-    }
-  }
-  else
-  {
-    was_link_up = 0U;
-  }
 /* USER CODE END ETH link Thread core code for User BSP */
 
     osDelay(100);
@@ -984,5 +959,127 @@ void HAL_ETH_TxFreeCallback(uint32_t * buff)
 }
 
 /* USER CODE BEGIN 8 */
+
+/* Link handling. Replaces the generated loop in ethernet_link_thread() for two reasons:
+ *  - The generated loop called netif_set_link_up()/HAL_ETH_Start_IT() from this thread, racing the
+ *    tcpip thread inside etharp and HAL_ETH_Transmit_IT. Those now run on the tcpip thread.
+ *  - netif_set_link_up() sends an ARP, so this thread blocked in low_level_output() whenever TX
+ *    stalled, and then nothing could recover the link. This thread now never transmits, so it can
+ *    always restart a stalled TX DMA and keep running the link watchdog.
+ * lwIP calls are posted with tcpip_try_callback() so this thread never waits on a full tcpip mbox
+ * (the tcpip thread may itself be waiting for TX); a post that fails is retried on the next pass. */
+
+static uint32_t s_link_speed;
+static uint32_t s_link_duplex;
+
+static void eth_if_up_cb(void *arg)
+{
+  struct netif *netif = (struct netif *)arg;
+  ETH_MACConfigTypeDef mac = {0};
+
+  HAL_ETH_GetMACConfig(&heth, &mac);
+  mac.DuplexMode = s_link_duplex;
+  mac.Speed = s_link_speed;
+  HAL_ETH_SetMACConfig(&heth, &mac);
+  HAL_ETH_Start_IT(&heth);
+  netif_set_up(netif);
+  netif_set_link_up(netif);
+}
+
+static void eth_if_down_cb(void *arg)
+{
+  struct netif *netif = (struct netif *)arg;
+
+  HAL_ETH_Stop_IT(&heth);
+  /* The HAL never clears HAL_ETH_ERROR_BUSY. Left set, a frame sent while stopped (mDNS and IGMP
+   * still send on a down netif) makes low_level_output() wait for TX space that never comes, and
+   * the tcpip thread hangs. Cleared, HAL_ETH_Transmit_IT()'s refusal is a plain error: dropped. */
+  heth.ErrorCode = HAL_ETH_ERROR_NONE;
+  netif_set_down(netif);
+  netif_set_link_down(netif);
+}
+
+/* After a PHY reset or a cable pull mid-frame the TX DMA can suspend on a transmit underflow or
+ * jabber timeout with frames still queued. HAL_ETH_Transmit_IT() only issues a poll demand when
+ * TBUS is set, so without this the queue never drains and low_level_output() waits forever.
+ * Acts only when the DMA sits on the same owned descriptor for two passes (100 ms), so a frame
+ * the HAL is about to start is left alone. */
+static void eth_tx_kick(void)
+{
+  static uint32_t s_stuck_desc = 0U;
+  ETH_TypeDef *eth = heth.Instance;
+  uint32_t cur = 0U;
+
+  if (((eth->DMAOMR & ETH_DMAOMR_ST) != 0U) &&
+      ((eth->DMASR & ETH_DMASR_TPS) == ETH_DMASR_TPS_Suspended))
+  {
+    cur = eth->DMACHTDR;
+    if ((((const ETH_DMADescTypeDef *)cur)->DESC0 & ETH_DMATXDESC_OWN) == 0U)
+    {
+      cur = 0U;   /* idle: nothing queued */
+    }
+  }
+  if ((cur != 0U) && (cur == s_stuck_desc))
+  {
+    eth->DMASR = ETH_DMASR_TUS | ETH_DMASR_TJTS | ETH_DMASR_TBUS;   /* write-1-to-clear */
+    eth->DMATPDR = 0U;
+    g_eth_tx_kicks++;
+    cur = 0U;
+  }
+  s_stuck_desc = cur;
+}
+
+static void eth_link_loop(struct netif *netif)
+{
+  /* The interface state last handed to the tcpip thread. low_level_init() already brings the
+   * interface up when the cable is in at boot. */
+  bool ifUp = netif_is_link_up(netif);
+
+  EthLinkWd_Init(&g_eth_link_wd);
+  for (;;)
+  {
+    eth_tx_kick();
+
+    int32_t phy = DP83848_GetLinkState(&DP83848);
+    if (ifUp && (phy <= DP83848_STATUS_LINK_DOWN))
+    {
+      if (tcpip_try_callback(eth_if_down_cb, netif) == ERR_OK) { ifUp = false; }
+    }
+    else if (!ifUp && (phy >= DP83848_STATUS_100MBITS_FULLDUPLEX) &&
+             (phy <= DP83848_STATUS_10MBITS_HALFDUPLEX))
+    {
+      s_link_speed = ((phy == DP83848_STATUS_100MBITS_FULLDUPLEX) ||
+                      (phy == DP83848_STATUS_100MBITS_HALFDUPLEX)) ? ETH_SPEED_100M : ETH_SPEED_10M;
+      s_link_duplex = ((phy == DP83848_STATUS_100MBITS_FULLDUPLEX) ||
+                       (phy == DP83848_STATUS_10MBITS_FULLDUPLEX)) ? ETH_FULLDUPLEX_MODE
+                                                                    : ETH_HALFDUPLEX_MODE;
+      if (tcpip_try_callback(eth_if_up_cb, netif) == ERR_OK) { ifUp = true; }
+    }
+
+    /* Link up but no two-way traffic (PHY polarity locked wrong): probe, then reset the PHY. */
+    switch (EthLinkWd_Step(&g_eth_link_wd, HAL_GetTick(), netif_is_link_up(netif),
+                           g_eth_rx_frames, g_eth_rx_proof, g_eth_rx_unicast,
+                           !ip4_addr_isany_val(*netif_ip4_gw(netif))))
+    {
+    case ETH_WD_ACT_ARP_PROBE:
+      (void)tcpip_try_callback(eth_send_gw_arp_cb, netif);
+      break;
+    case ETH_WD_ACT_RESET_PHY:
+      if (ifUp && (tcpip_try_callback(eth_if_down_cb, netif) == ERR_OK)) { ifUp = false; }
+      HAL_GPIO_WritePin(ETH_RST_N_GPIO_Port, ETH_RST_N_Pin, GPIO_PIN_RESET);
+      osDelay(25);
+      HAL_GPIO_WritePin(ETH_RST_N_GPIO_Port, ETH_RST_N_Pin, GPIO_PIN_SET);
+      osDelay(200);
+      /* Same as LOW_LEVEL_INIT: advertise 10BASE-T only, restart auto-negotiation. */
+      ETH_PHY_IO_WriteReg(DP83848.DevAddr, 0x04U, 0x0061U);
+      ETH_PHY_IO_WriteReg(DP83848.DevAddr, 0x00U, 0x1200U);
+      break;
+    default:
+      break;
+    }
+
+    osDelay(100);
+  }
+}
 
 /* USER CODE END 8 */

@@ -13,5 +13,6 @@ run() {
     echo "== $name"
     $CC $CFLAGS "$@" -o "$OUT/$name" -lm && "$OUT/$name" || fail=1
 }
+run test_eth_link_wd "$ROOT/tests/host/test_eth_link_wd.c" "$ROOT/Core/Src/eth_link_wd.c"
 run test_num_fmt     "$ROOT/tests/host/test_num_fmt.c"     "$ROOT/Core/Src/num_fmt.c"
 [ $fail -eq 0 ] && echo "ALL HOST TESTS PASSED" || { echo "HOST TESTS FAILED"; exit 1; }
