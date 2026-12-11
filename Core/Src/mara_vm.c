@@ -129,6 +129,66 @@ static VM_NOINLINE float read_float(const VmInstance_t *p_vm, uint16_t slotId)
     }
 }
 
+/* ---- Exact mixed long/float ordering without double arithmetic ----
+ * A compare operand is either an exact int64 (LONG slots) or a float (every other type,
+ * as read_float gives it). The result matches comparing both values promoted to double:
+ * VM_ORD_UNORDERED when a NaN is involved, so every relation except "!=" is false. */
+#define VM_ORD_LT        (-1)
+#define VM_ORD_EQ        0
+#define VM_ORD_GT        1
+#define VM_ORD_UNORDERED 2
+
+typedef struct {
+    bool    isLong;
+    int64_t l;
+    float   f;
+} VmNum_t;
+
+static VM_NOINLINE VmNum_t read_num(const VmInstance_t *p_vm, uint16_t slotId)
+{
+    VmNum_t n;
+    n.isLong = ((uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_LONG);
+    n.l      = n.isLong ? read_long(p_vm, slotId) : 0;
+    n.f      = n.isLong ? 0.0f : read_float(p_vm, slotId);
+    return n;
+}
+
+static int8_t ord_long_float(int64_t l, float f)
+{
+    if (f != f) {
+        return VM_ORD_UNORDERED;
+    }
+    if (f >= 9223372036854775808.0f) {           /* >= 2^63 (and +inf) */
+        return VM_ORD_LT;
+    }
+    if (f < -9223372036854775808.0f) {           /* < -2^63 (and -inf) */
+        return VM_ORD_GT;
+    }
+    int64_t t = (int64_t)f;                      /* exact integer part, |f| < 2^63 */
+    if (l != t) {
+        return (l < t) ? VM_ORD_LT : VM_ORD_GT;
+    }
+    float frac = f - (float)t;                   /* exact: t is representable as float */
+    return (frac > 0.0f) ? VM_ORD_LT : ((frac < 0.0f) ? VM_ORD_GT : VM_ORD_EQ);
+}
+
+static VM_NOINLINE int8_t vm_num_ord(const VmNum_t *p_a, const VmNum_t *p_b)
+{
+    if (p_a->isLong && p_b->isLong) {
+        return (p_a->l < p_b->l) ? VM_ORD_LT : ((p_a->l > p_b->l) ? VM_ORD_GT : VM_ORD_EQ);
+    }
+    if (p_a->isLong) {
+        return ord_long_float(p_a->l, p_b->f);
+    }
+    if (p_b->isLong) {
+        int8_t o = ord_long_float(p_b->l, p_a->f);
+        return (o == VM_ORD_UNORDERED) ? o : (int8_t)-o;
+    }
+    if (p_a->f < p_b->f) { return VM_ORD_LT; }
+    if (p_a->f > p_b->f) { return VM_ORD_GT; }
+    return (p_a->f == p_b->f) ? VM_ORD_EQ : VM_ORD_UNORDERED;
+}
+
 static uint8_t vm_encode_ch455g_seg(int32_t code, bool dp)
 {
     static const uint8_t kSegLut[16] = {
@@ -1565,14 +1625,15 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         else if (opcode == VM_OP_CMP_LT) { res = (a < b); }
                         else                             { res = (a <= b); }
                     } else {
-                        double a = (tA == VM_TYPE_LONG) ? (double)read_long(p_vm, srcA) : (double)read_float(p_vm, srcA);
-                        double b = (tB == VM_TYPE_LONG) ? (double)read_long(p_vm, srcB) : (double)read_float(p_vm, srcB);
-                        if (opcode == VM_OP_CMP_EQ)      { res = (a == b); }
-                        else if (opcode == VM_OP_CMP_NE) { res = (a != b); }
-                        else if (opcode == VM_OP_CMP_GT) { res = (a > b); }
-                        else if (opcode == VM_OP_CMP_GE) { res = (a >= b); }
-                        else if (opcode == VM_OP_CMP_LT) { res = (a < b); }
-                        else                             { res = (a <= b); }
+                        VmNum_t a = read_num(p_vm, srcA);
+                        VmNum_t b = read_num(p_vm, srcB);
+                        int8_t  o = vm_num_ord(&a, &b);
+                        if (opcode == VM_OP_CMP_EQ)      { res = (o == VM_ORD_EQ); }
+                        else if (opcode == VM_OP_CMP_NE) { res = (o != VM_ORD_EQ); }
+                        else if (opcode == VM_OP_CMP_GT) { res = (o == VM_ORD_GT); }
+                        else if (opcode == VM_OP_CMP_GE) { res = (o == VM_ORD_GT || o == VM_ORD_EQ); }
+                        else if (opcode == VM_OP_CMP_LT) { res = (o == VM_ORD_LT); }
+                        else                             { res = (o == VM_ORD_LT || o == VM_ORD_EQ); }
                     }
                     write_bool(p_vm, dst, res ? 1U : 0U);
                 }
@@ -1595,12 +1656,16 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         int64_t hi = (a > b) ? a : b;
                         write_bool(p_vm, dst, (v >= lo && v <= hi) ? 1U : 0U);
                     } else {
-                        double v  = (tV == VM_TYPE_LONG) ? (double)read_long(p_vm, srcA) : (double)read_float(p_vm, srcA);
-                        double a  = (tA == VM_TYPE_LONG) ? (double)read_long(p_vm, minSlot) : (double)read_float(p_vm, minSlot);
-                        double b  = (tB == VM_TYPE_LONG) ? (double)read_long(p_vm, maxSlot) : (double)read_float(p_vm, maxSlot);
-                        double lo = (a < b) ? a : b;
-                        double hi = (a > b) ? a : b;
-                        write_bool(p_vm, dst, (v >= lo && v <= hi) ? 1U : 0U);
+                        VmNum_t v  = read_num(p_vm, srcA);
+                        VmNum_t a  = read_num(p_vm, minSlot);
+                        VmNum_t b  = read_num(p_vm, maxSlot);
+                        int8_t  ab = vm_num_ord(&a, &b);
+                        const VmNum_t *p_lo = (ab == VM_ORD_LT) ? &a : &b;   /* (a < b) ? a : b */
+                        const VmNum_t *p_hi = (ab == VM_ORD_GT) ? &a : &b;   /* (a > b) ? a : b */
+                        int8_t oLo = vm_num_ord(&v, p_lo);
+                        int8_t oHi = vm_num_ord(&v, p_hi);
+                        bool inRange = (oLo == VM_ORD_GT || oLo == VM_ORD_EQ) && (oHi == VM_ORD_LT || oHi == VM_ORD_EQ);
+                        write_bool(p_vm, dst, inRange ? 1U : 0U);
                     }
                 }
                 break;
