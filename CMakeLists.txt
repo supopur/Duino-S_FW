@@ -31,11 +31,22 @@ message("Build type: " ${CMAKE_BUILD_TYPE})
 # Enable CMake support for ASM and C languages
 enable_language(C ASM)
 
+# Link-time optimisation for every target (saves ~17 KB of flash). Must be set before any
+# target is created, including the CubeMX object libraries (HAL, FreeRTOS, lwIP, USB).
+set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+
 # Create an executable object type
 add_executable(${CMAKE_PROJECT_NAME})
 
 # Add STM32CubeMX generated sources
 add_subdirectory(cmake/stm32cubemx)
+
+# The FreeRTOS port reaches vTaskSwitchContext and pxCurrentTCB only from inline asm, which LTO
+# cannot see: compile it as a normal object so those symbols stay visible to the linker.
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/Middlewares/Third_Party/FreeRTOS/Source/portable/GCC/ARM_CM4F/port.c
+    DIRECTORY cmake/stm32cubemx
+    PROPERTIES COMPILE_OPTIONS "-fno-lto")
 
 # Link directories setup
 target_link_directories(${CMAKE_PROJECT_NAME} PRIVATE
