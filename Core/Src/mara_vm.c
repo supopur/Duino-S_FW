@@ -18,6 +18,23 @@
 #define VM_LD_COIL_POS        4U
 #define VM_LD_COIL_NEG        5U
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+/* Little-endian target (Cortex-M4, the IDE's host simulator): one unaligned load each.
+ * The interpreter decodes ~200 operands, so this saves ~1 KB over byte assembly. */
+static inline uint16_t read_u16_le(const uint8_t *p_buf)
+{
+    uint16_t v;
+    memcpy(&v, p_buf, sizeof(v));
+    return v;
+}
+
+static inline uint32_t read_u32_le(const uint8_t *p_buf)
+{
+    uint32_t v;
+    memcpy(&v, p_buf, sizeof(v));
+    return v;
+}
+#else
 static uint16_t read_u16_le(const uint8_t *p_buf)
 {
     return (uint16_t)p_buf[0] | ((uint16_t)p_buf[1] << 8U);
@@ -30,6 +47,7 @@ static uint32_t read_u32_le(const uint8_t *p_buf)
          | ((uint32_t)p_buf[2] << 16U)
          | ((uint32_t)p_buf[3] << 24U);
 }
+#endif
 
 static uint64_t read_u64_le(const uint8_t *p_buf)
 {

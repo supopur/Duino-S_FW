@@ -109,6 +109,13 @@ static void prot_crypt_payload(const uint8_t key[32], uint16_t seqId, uint8_t di
     }
 }
 
+#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
+/* Little-endian target: single unaligned loads/stores (saves code across ~60 call sites). */
+static inline void write_u16_le(uint8_t *p_buf, uint16_t val) { memcpy(p_buf, &val, sizeof(val)); }
+static inline void write_u32_le(uint8_t *p_buf, uint32_t val) { memcpy(p_buf, &val, sizeof(val)); }
+static inline uint16_t read_u16_le(const uint8_t *p_buf) { uint16_t v; memcpy(&v, p_buf, sizeof(v)); return v; }
+static inline uint32_t read_u32_le(const uint8_t *p_buf) { uint32_t v; memcpy(&v, p_buf, sizeof(v)); return v; }
+#else
 static void write_u16_le(uint8_t *p_buf, uint16_t val)
 {
     p_buf[0] = (uint8_t)(val & 0xFFU);
@@ -135,6 +142,7 @@ static uint32_t read_u32_le(const uint8_t *p_buf)
          | ((uint32_t)p_buf[2] << 16U)
          | ((uint32_t)p_buf[3] << 24U);
 }
+#endif
 
 static void send_response(ProtInstance_t *p_prot, uint16_t seqId, uint8_t opcode,
                           ProtStatus_t status, uint16_t payloadLen)
