@@ -72,7 +72,7 @@ Query device identity, transport MTU, and loaded program metadata.
 - **Response (`44` bytes):**
   - `[0..1]` `uint16_t protoVersion` (`0x0001`)
   - `[2..3]` `uint16_t modelId`
-  - `[4..7]` `uint32_t fwVersion`
+  - `[4..7]` `uint32_t fwVersion`: `(major << 16) | (minor << 8) | patch`, e.g. `0x00010000` = 1.0.0
   - `[8]` `uint8_t transportKind` (`ProtTransportKind_t`)
   - `[9..10]` `uint16_t maxMtuBytes`
   - `[11]` `uint8_t vmState` (`VmState_t`)

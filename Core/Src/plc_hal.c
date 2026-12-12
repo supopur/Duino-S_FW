@@ -28,6 +28,15 @@
 #include <math.h>
 #include <string.h>
 
+#define PLC_HAL_STR_(x) #x
+#define PLC_HAL_STR(x)  PLC_HAL_STR_(x)
+// Read from the .bin by the release tool (maraview cdn/updates/release.mjs), so an image can only be
+// published under the version and model it reports.
+__attribute__((used, section(".fw_version_tag"))) const char g_plc_hal_fwVersionTag[] =
+    "MARAFW:" PLC_HAL_STR(PLC_HAL_FW_VERSION_MAJOR) "." PLC_HAL_STR(PLC_HAL_FW_VERSION_MINOR) "."
+    PLC_HAL_STR(PLC_HAL_FW_VERSION_PATCH) ":0407;";
+_Static_assert(PLC_HAL_MODEL_ID == 0x0407U, "update the model in g_plc_hal_fwVersionTag");
+
 #define PLC_DIO_MAX_INDEX        28U
 #define PLC_PWM_COUNT            8U
 #define PLC_ADC_COUNT            4U

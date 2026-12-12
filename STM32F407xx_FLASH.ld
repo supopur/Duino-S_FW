@@ -105,6 +105,7 @@ SECTIONS
     . = ALIGN(4);
     *(.rodata)         /* .rodata sections (constants, strings, etc.) */
     *(.rodata*)        /* .rodata* sections (constants, strings, etc.) */
+    KEEP(*(.fw_version_tag)) /* version tag the release tool reads from the .bin (plc_hal.c) */
     . = ALIGN(4);
   } >FLASH
 
