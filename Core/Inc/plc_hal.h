@@ -15,7 +15,7 @@ extern "C" {
 // Firmware version, reported by GET_INFO as (major << 16) | (minor << 8) | patch.
 // Bump these for every release: MaraFlow compares them with the update server's version.
 #define PLC_HAL_FW_VERSION_MAJOR 1
-#define PLC_HAL_FW_VERSION_MINOR 0
+#define PLC_HAL_FW_VERSION_MINOR 1
 #define PLC_HAL_FW_VERSION_PATCH 0
 #define PLC_HAL_FW_VERSION       ((PLC_HAL_FW_VERSION_MAJOR << 16) | (PLC_HAL_FW_VERSION_MINOR << 8) | PLC_HAL_FW_VERSION_PATCH)
 #define PLC_HAL_MODEL_ID         0x0407U   /* keep the tag in plc_hal.c in step */
