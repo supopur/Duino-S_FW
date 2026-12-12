@@ -2420,8 +2420,8 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 if (p_vm->hal.stepper_update != NULL) {
                     int64_t pos = 0;
                     uint8_t bsy = 0U, dn = 0U, err = 0U;
-                    uint8_t subMode  = (uint8_t)(flags & 0x0FU);
-                    uint8_t ctrlMode = (uint8_t)((flags >> 4U) & 0x03U);
+                    uint8_t subMode  = (uint8_t)(flags & 0x1FU);
+                    uint8_t ctrlMode = (uint8_t)((flags >> 5U) & 0x03U);
                     p_vm->hal.stepper_update((uint8_t)srcA, 0U, subMode, ctrlMode,
                                              enabled ? 1U : 0U, read_bool(p_vm, runSlot),
                                              read_bool(p_vm, dirSlot), read_bool(p_vm, hldSlot),
