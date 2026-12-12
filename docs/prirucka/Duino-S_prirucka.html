@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<title>Duino-S – Příručka pro školy</title>
+<style>
+  @page { size: A4; margin: 18mm 18mm 20mm 18mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Helvetica Neue", Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1c1c1c; margin: 0; }
+  h1 { font-size: 26pt; margin: 0 0 4pt 0; color: #0b3a5b; letter-spacing: -0.3pt; }
+  h2 { font-size: 15pt; color: #0b3a5b; margin: 20pt 0 6pt 0; padding-bottom: 3pt; border-bottom: 1.5pt solid #0b3a5b; break-after: avoid; }
+  h3 { font-size: 11.5pt; color: #0b3a5b; margin: 13pt 0 4pt 0; break-after: avoid; }
+  p { margin: 0 0 6pt 0; }
+  ul, ol { margin: 0 0 7pt 0; padding-left: 18pt; }
+  li { margin-bottom: 2pt; }
+  ol.steps { counter-reset: step; list-style: none; padding-left: 0; }
+  ol.steps > li { counter-increment: step; position: relative; padding-left: 22pt; margin-bottom: 4pt; }
+  ol.steps > li::before { content: counter(step); position: absolute; left: 0; top: 0; width: 15pt; height: 15pt;
+    border-radius: 50%; background: #0b3a5b; color: #fff; font-size: 8.5pt; font-weight: bold; text-align: center; line-height: 15pt; }
+  table { border-collapse: collapse; width: 100%; margin: 4pt 0 9pt 0; font-size: 9.8pt; break-inside: avoid; }
+  th, td { border: 0.6pt solid #b9c4cc; padding: 3.5pt 6pt; text-align: left; vertical-align: top; }
+  th { background: #e8eef2; color: #0b3a5b; }
+  code { font-family: Menlo, Consolas, monospace; font-size: 9.2pt; background: #f1f3f5; padding: 0.5pt 3pt; border-radius: 2pt; }
+  pre { font-family: Menlo, Consolas, monospace; font-size: 9pt; background: #f1f3f5; padding: 6pt 8pt; border-radius: 3pt; margin: 3pt 0 8pt 0; white-space: pre-wrap; }
+  .box { border-left: 4pt solid; padding: 5pt 8pt; margin: 6pt 0 9pt 0; break-inside: avoid; }
+  .box b.label { display: block; font-size: 9pt; letter-spacing: 0.6pt; margin-bottom: 1pt; }
+  .note { border-color: #4a7fa7; background: #eef4f9; }
+  .caution { border-color: #d08a00; background: #fff6e2; }
+  .warning { border-color: #c0392b; background: #fdecea; }
+  .cover { border-bottom: 3pt solid #0b3a5b; padding-bottom: 10pt; margin-bottom: 14pt; }
+  .subtitle { font-size: 13pt; color: #3d5a70; margin: 0; }
+  .meta { font-size: 9pt; color: #6b7c88; margin-top: 6pt; }
+  .toc { columns: 2; column-gap: 18pt; font-size: 10pt; margin: 4pt 0 0 0; padding-left: 16pt; }
+  .pagebreak { break-before: page; }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <h1>Duino-S</h1>
+  <p class="subtitle">Příručka pro školy: první kroky a komunikace</p>
+  <p class="meta">Pro firmware verze 1.0 · prosinec 2026</p>
+</div>
+
+<p><b>Obsah</b></p>
+<ol class="toc">
+  <li>O této příručce</li>
+  <li>První kroky</li>
+  <li>Komunikace</li>
+  <li>Když něco nefunguje</li>
+</ol>
+
+<h2>1&nbsp;&nbsp;O této příručce</h2>
+<p>Tato příručka je pro žáky a učitele.</p>
+<p>Příručka popisuje, jak připojit PLC Duino-S k počítači. Příručka také popisuje, jak PLC komunikuje s jinými zařízeními.</p>
+<p>Program pro PLC napíšete v programu MaraFlow. Popis vstupů a výstupů PLC je v samostatném dokumentu.</p>
+
+<h3>Značky v příručce</h3>
+<div class="box warning"><b class="label">VAROVÁNÍ</b>Nebezpečí pro lidi. Dodržte pokyny.</div>
+<div class="box caution"><b class="label">UPOZORNĚNÍ</b>Nebezpečí poškození PLC nebo jiného zařízení.</div>
+<div class="box note"><b class="label">POZNÁMKA</b>Užitečná informace.</div>
+
+<h2>2&nbsp;&nbsp;První kroky</h2>
+
+<h3>2.1&nbsp;&nbsp;Co potřebujete</h3>
+<ul>
+  <li>PLC Duino-S.</li>
+  <li>Počítač s programem MaraFlow.</li>
+  <li>Kabel USB. Nebo kabel Ethernet a síťový přepínač (switch).</li>
+  <li>Zdroj 24 V DC. Zdroj potřebujete jen tehdy, když PLC nenapájíte z USB.</li>
+</ul>
+
+<h3>2.2&nbsp;&nbsp;Napájení</h3>
+<p>PLC můžete napájet dvěma způsoby:</p>
+<ul>
+  <li>z portu USB počítače (5 V),</li>
+  <li>ze zdroje 24 V DC, který připojíte na svorky PLC.</li>
+</ul>
+<div class="box warning"><b class="label">VAROVÁNÍ</b>Před zapojováním vodičů na svorky odpojte napájení.</div>
+
+<h3>2.3&nbsp;&nbsp;Režim komunikace: USB nebo Ethernet</h3>
+<p>PLC komunikuje s počítačem v jednom ze dvou režimů: <b>režim USB</b> nebo <b>režim Ethernet</b>. PLC používá vždy jen jeden režim.</p>
+<p>PLC si režim zapamatuje i po vypnutí napájení. Nové PLC je v režimu USB.</p>
+<p><b>Postup změny režimu:</b></p>
+<ol class="steps">
+  <li>Stiskněte současně tlačítka na vstupech DI14 a DI15.</li>
+  <li>Držte obě tlačítka 10 sekund.</li>
+  <li>Zkontrolujte signalizaci nového režimu:
+    <ul>
+      <li>Režim Ethernet: výstup DO16 se rozsvítí na 1 sekundu.</li>
+      <li>Režim USB: výstup DO18 dvakrát blikne.</li>
+    </ul>
+  </li>
+  <li>Uvolněte tlačítka. PLC se restartuje v novém režimu.</li>
+</ol>
+<div class="box note"><b class="label">POZNÁMKA</b>Při změně režimu PLC zastaví program. Když program používá DI14 nebo DI15 jako výstup, tlačítka režim nezmění.</div>
+
+<h3>2.4&nbsp;&nbsp;Připojení přes USB</h3>
+<ol class="steps">
+  <li>Zkontrolujte, že PLC je v režimu USB.</li>
+  <li>Připojte PLC kabelem USB k počítači.</li>
+  <li>Počítač zobrazí PLC jako sériový port (například <code>COM3</code> ve Windows).</li>
+  <li>V programu MaraFlow vyberte tento sériový port a připojte se k PLC.</li>
+</ol>
+
+<h3>2.5&nbsp;&nbsp;Připojení přes Ethernet</h3>
+<p>Nové PLC má toto nastavení sítě:</p>
+<table>
+  <tr><th style="width:42%">Položka</th><th>Výchozí hodnota</th></tr>
+  <tr><td>IP adresa</td><td><code>192.168.1.77</code> (pevná adresa)</td></tr>
+  <tr><td>Maska podsítě</td><td><code>255.255.255.0</code></td></tr>
+  <tr><td>Brána</td><td><code>192.168.1.1</code></td></tr>
+  <tr><td>Název v síti</td><td><code>duinos.local</code>, ve Windows také <code>DUINOS</code></td></tr>
+  <tr><td>Port pro program MaraFlow</td><td>5020 (TCP)</td></tr>
+  <tr><td>Port webové stránky</td><td>80 (HTTP)</td></tr>
+  <tr><td>Rychlost sítě</td><td>10 Mbit/s</td></tr>
+</table>
+<ol class="steps">
+  <li>Zkontrolujte, že PLC je v režimu Ethernet.</li>
+  <li>Připojte PLC kabelem Ethernet k síťovému přepínači.</li>
+  <li>Připojte počítač ke stejné síti. Počítač musí mít adresu ze stejné podsítě, například <code>192.168.1.10</code>.</li>
+  <li>V programu MaraFlow zadejte adresu PLC <code>192.168.1.77</code> nebo název <code>duinos.local</code>.</li>
+</ol>
+<div class="box note"><b class="label">POZNÁMKA</b>Každé PLC v jedné síti musí mít jinou IP adresu a jiný název jednotky. IP adresu a název jednotky změníte v konfiguraci jednotky. PLC také může dostat adresu automaticky ze serveru DHCP.</div>
+<div class="box note"><b class="label">POZNÁMKA</b>PLC vytvoří název v síti z názvu jednotky. Velká písmena změní na malá. Mezery a jiné znaky změní na pomlčku. Příklad: název jednotky „Linka 2“ dá název <code>linka-2.local</code>.</div>
+
+<h3>2.6&nbsp;&nbsp;Heslo</h3>
+<p>PLC chrání změny heslem. Výchozí heslo je <code>admin</code>.</p>
+<ul>
+  <li>Bez hesla můžete číst hodnoty a stav PLC.</li>
+  <li>S heslem můžete nahrát program a změnit konfiguraci.</li>
+</ul>
+<div class="box caution"><b class="label">UPOZORNĚNÍ</b>Změňte výchozí heslo, když mají do sítě s PLC přístup jiní lidé.</div>
+
+<h3>2.7&nbsp;&nbsp;Nahrání a spuštění programu</h3>
+<ol class="steps">
+  <li>Napište program v programu MaraFlow.</li>
+  <li>Připojte se k PLC přes USB nebo Ethernet.</li>
+  <li>Nahrajte program do PLC.</li>
+</ol>
+<p>PLC uloží program do své paměti. Program zůstane v PLC i po vypnutí napájení.</p>
+<p>Po zapnutí napájení PLC spustí program automaticky. Když PLC program zastaví, PLC vypne všechny výstupy. Obě funkce můžete změnit v konfiguraci jednotky.</p>
+
+<h2>3&nbsp;&nbsp;Komunikace</h2>
+
+<h3>3.1&nbsp;&nbsp;Přehled</h3>
+<table>
+  <tr><th style="width:28%">Rozhraní</th><th style="width:20%">Režim</th><th>Použití</th></tr>
+  <tr><td>USB</td><td>USB</td><td>Připojení programu MaraFlow.</td></tr>
+  <tr><td>Ethernet, port 5020</td><td>Ethernet</td><td>Připojení programu MaraFlow.</td></tr>
+  <tr><td>Webová stránka</td><td>Ethernet</td><td>Ovládací panel (HMI) ve webovém prohlížeči.</td></tr>
+  <tr><td>MQTT</td><td>Ethernet</td><td>PLC posílá hodnoty na server MQTT.</td></tr>
+  <tr><td>HTTP POST</td><td>Ethernet</td><td>Program posílá hodnoty na webový server.</td></tr>
+  <tr><td>NTP</td><td>Ethernet</td><td>PLC si nastaví čas podle serveru v síti.</td></tr>
+  <tr><td>RS485</td><td>USB i Ethernet</td><td>Program MaraFlow nebo Modbus RTU.</td></tr>
+</table>
+
+<h3>3.2&nbsp;&nbsp;Webová stránka (HMI)</h3>
+<p>V režimu Ethernet má PLC webový server.</p>
+<ol class="steps">
+  <li>Otevřete webový prohlížeč.</li>
+  <li>Zadejte adresu <code>http://duinos.local</code> nebo <code>http://192.168.1.77</code>.</li>
+</ol>
+<p>PLC zobrazí ovládací panel (HMI). Ovládací panel vytvoříte na počítači a nahrajete ho do PLC. Když PLC ovládací panel nemá, zobrazí jednoduchou výchozí stránku.</p>
+<p>Ovládací panel čte hodnoty bez hesla. Pro změnu hodnot zadejte heslo PLC. Po 5 chybných heslech PLC 10 sekund nepřijme žádné heslo.</p>
+
+<h3>3.3&nbsp;&nbsp;RS485</h3>
+<p>PLC má jedno rozhraní RS485. Formát přenosu je 8 datových bitů, bez parity, 1 stop bit (8N1).</p>
+<p>V konfiguraci jednotky nastavte režim RS485:</p>
+<table>
+  <tr><th style="width:28%">Režim RS485</th><th>Funkce</th></tr>
+  <tr><td>MaraProt (výchozí)</td><td>Program MaraFlow se připojí k PLC přes RS485.</td></tr>
+  <tr><td>Modbus RTU master</td><td>PLC čte a zapisuje hodnoty v jiných zařízeních. Čtení a zápis řídí bloky v programu.</td></tr>
+  <tr><td>Modbus RTU slave</td><td>Jiné zařízení čte a zapisuje hodnoty v PLC. Adresa PLC je číslo stanice. Hodnoty pro Modbus nastavíte v mapě Modbus v konfiguraci.</td></tr>
+</table>
+<p>Rychlost přenosu: 9600, 19200, 38400, 57600, <b>115200</b> (výchozí), 230400, 460800 nebo 921600 Bd. Výchozí číslo stanice je 1.</p>
+<div class="box note"><b class="label">POZNÁMKA</b>Všechna zařízení na jedné lince RS485 musí mít stejnou rychlost přenosu. Každé zařízení musí mít jiné číslo stanice.</div>
+
+<h3>3.4&nbsp;&nbsp;MQTT</h3>
+<p>MQTT je protokol pro posílání hodnot přes síť. PLC posílá hodnoty na server MQTT (broker). Jiné programy hodnoty ze serveru čtou, například Node-RED nebo Home Assistant.</p>
+<ul>
+  <li>MQTT funguje jen v režimu Ethernet.</li>
+  <li>PLC hodnoty jen posílá. PLC nepřijímá příkazy přes MQTT.</li>
+  <li>PLC posílá zprávy bez šifrování. Používejte MQTT jen v místní síti.</li>
+</ul>
+
+<p><b>Nastavení</b> (konfigurace jednotky, část MQTT):</p>
+<table>
+  <tr><th style="width:34%">Položka</th><th>Popis</th></tr>
+  <tr><td>Zapnuto</td><td>Výchozí: vypnuto.</td></tr>
+  <tr><td>Server</td><td>IP adresa nebo název serveru MQTT.</td></tr>
+  <tr><td>Port</td><td>Výchozí: 1883.</td></tr>
+  <tr><td>Uživatel a heslo</td><td>Vyplňte jen tehdy, když je server vyžaduje.</td></tr>
+  <tr><td>Základní téma</td><td>Začátek všech témat. Výchozí: <code>plc</code>.</td></tr>
+  <tr><td>Způsob odesílání</td><td>Pravidelně, při změně, nebo oboje (výchozí).</td></tr>
+  <tr><td>Interval</td><td>Čas mezi pravidelnými odesláními. Výchozí: 5 s.</td></tr>
+</table>
+
+<p><b>Mapa hodnot.</b> V mapě vyberete hodnoty, které PLC posílá. Mapa má nejvíce 32 řádků. Každý řádek má:</p>
+<ul>
+  <li>zdroj: vstup, výstup, analogová hodnota nebo proměnná programu,</li>
+  <li>název hodnoty (nejvíce 23 znaků),</li>
+  <li>počet desetinných míst,</li>
+  <li>pásmo necitlivosti: PLC pošle hodnotu, jen když se změní více než o toto pásmo,</li>
+  <li>zachování zprávy (retain): server si zapamatuje poslední hodnotu.</li>
+</ul>
+
+<p><b>Témata a zprávy.</b> PLC posílá každou hodnotu jako text do tématu:</p>
+<pre>&lt;základní téma&gt;/&lt;název jednotky&gt;/&lt;název hodnoty&gt;</pre>
+<p>Příklad: téma <code>skola/duinos/teplota</code>, zpráva <code>23.5</code>. Logické hodnoty mají zprávu <code>0</code> nebo <code>1</code>.</p>
+<p>PLC také posílá svůj stav do tématu <code>&lt;základní téma&gt;/&lt;název jednotky&gt;/status</code>. Zpráva je <code>online</code> nebo <code>offline</code>. Když PLC ztratí spojení, server pošle zprávu <code>offline</code> sám.</p>
+
+<p><b>Zkouška.</b> Na počítači se serverem Mosquitto zadejte tento příkaz:</p>
+<pre>mosquitto_sub -h &lt;adresa serveru&gt; -t 'skola/#' -v</pre>
+<p>Příkaz zobrazí všechna témata a zprávy od PLC.</p>
+<div class="box note"><b class="label">POZNÁMKA</b>Analogové vstupy mají malý šum. Když je pásmo necitlivosti menší než šum, PLC posílá hodnotu stále. Nastavte pásmo necitlivosti větší, například 30.</div>
+
+<h3>3.5&nbsp;&nbsp;HTTP POST</h3>
+<p>Program může poslat hodnoty na webový server zprávou HTTP POST. Pro to použijte v programu blok RestPost.</p>
+<ul>
+  <li>HTTP POST funguje jen v režimu Ethernet.</li>
+  <li>PLC posílá zprávy bez šifrování. PLC nepodporuje HTTPS.</li>
+</ul>
+
+<h3>3.6&nbsp;&nbsp;Čas ze sítě (NTP)</h3>
+<p>PLC má hodiny reálného času. PLC si může nastavit čas podle serveru NTP.</p>
+<ul>
+  <li>Výchozí stav: vypnuto. Zapněte NTP v konfiguraci jednotky.</li>
+  <li>Výchozí server: <code>pool.ntp.org</code>. Tento server je v internetu. PLC potřebuje správnou bránu a přístup do internetu.</li>
+</ul>
+
+<h2>4&nbsp;&nbsp;Když něco nefunguje</h2>
+<table>
+  <tr><th style="width:30%">Problém</th><th style="width:30%">Možná příčina</th><th>Postup</th></tr>
+  <tr><td>Počítač nezobrazí sériový port.</td><td>PLC je v režimu Ethernet.</td><td>Změňte režim na USB (kapitola 2.3).</td></tr>
+  <tr><td>PLC neodpovídá v síti.</td><td>PLC je v režimu USB.</td><td>Změňte režim na Ethernet (kapitola 2.3).</td></tr>
+  <tr><td>PLC neodpovídá v síti.</td><td>Počítač je v jiné podsíti.</td><td>Nastavte počítači adresu ze stejné podsítě (kapitola 2.5).</td></tr>
+  <tr><td>PLC odpovídá jen někdy.</td><td>Dvě zařízení mají stejnou IP adresu.</td><td>Nastavte každému PLC jinou IP adresu.</td></tr>
+  <tr><td>Název <code>duinos.local</code> nefunguje.</td><td>Počítač nepodporuje názvy <code>.local</code>.</td><td>Zadejte IP adresu PLC.</td></tr>
+  <tr><td>Server MQTT nedostává hodnoty.</td><td>PLC je v režimu USB, nebo je adresa serveru chybná.</td><td>Zkontrolujte režim a nastavení MQTT (kapitola 3.4).</td></tr>
+  <tr><td>PLC posílá analogovou hodnotu stále.</td><td>Pásmo necitlivosti je malé.</td><td>Zvětšete pásmo necitlivosti.</td></tr>
+  <tr><td>PLC nepřijme heslo.</td><td>5 chybných hesel za sebou.</td><td>Počkejte 10 sekund. Zadejte správné heslo.</td></tr>
+</table>
+
+</body>
+</html>
