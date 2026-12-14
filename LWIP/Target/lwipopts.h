@@ -78,7 +78,7 @@
 /*----- Value in opt.h for LWIP_NETIF_LINK_CALLBACK: 0 -----*/
 #define LWIP_NETIF_LINK_CALLBACK 1
 /*----- Value in opt.h for TCPIP_THREAD_STACKSIZE: 0 -----*/
-#define TCPIP_THREAD_STACKSIZE 2048
+#define TCPIP_THREAD_STACKSIZE 3072
 /*----- Value in opt.h for TCPIP_THREAD_PRIO: 1 -----*/
 #define TCPIP_THREAD_PRIO 24
 /*----- Value in opt.h for TCPIP_MBOX_SIZE: 0 -----*/
@@ -160,6 +160,15 @@
  * ~270 call sites and message strings cost flash. LWIP_ERROR checks (bad-argument handling)
  * are unaffected. */
 #define LWIP_NOASSERT
+
+/* The tcpip thread stack is 3072 B: the mDNS reply path needs about 2.35 KB. PBUF_POOL pays for
+ * it: RX frames use the zero-copy RX_POOL in ethernetif.c, and only udp.c's multicast clone
+ * (SO_REUSE, off) would allocate from PBUF_POOL. 4 is the minimum the TCP_WND sanity check allows. */
+#define PBUF_POOL_SIZE                  4
+/* Each out-of-order segment holds a whole 1.5 KB RX buffer. Without a limit one peer could
+ * hold all 12 with tiny segments and stop all reception. */
+#define TCP_OOSEQ_MAX_PBUFS             2
+#define TCP_OOSEQ_MAX_BYTES             (4U * TCP_MSS)
 /* USER CODE END 1 */
 
 #ifdef __cplusplus

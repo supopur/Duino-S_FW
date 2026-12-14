@@ -71,6 +71,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/num_fmt.c
     Core/Src/eth_link_wd.c
     Core/Src/netbiosns.c
+    Core/Src/net_parse.c
     Core/Src/plc_hal.c
     Core/Src/rest_client.c
     Core/Src/sht40.c

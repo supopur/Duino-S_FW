@@ -5,6 +5,7 @@
 // mqtt_tick_cb, posted from MQTT_Pub_Poll() every MQTT_PUB_TICK_MS.
 
 #include "mqtt_pub.h"
+#include "net_parse.h"
 #include "num_fmt.h"
 #include "cmsis_os.h"
 #include "lwip.h"
@@ -433,6 +434,8 @@ void MQTT_Pub_Configure(const ProtMqttConfig_t *p_cfg, const char *p_unitName)
     if (p_unitName != NULL) {
         strncpy(unit, p_unitName, sizeof(unit) - 1U);
     }
+    /* The unit name is a topic level: a wildcard in it makes the broker refuse CONNECT. */
+    NETP_MqttTopicSegment(unit);
     if (unit[0] == '\0') {
         strncpy(unit, "plc", sizeof(unit) - 1U);
     }

@@ -33,11 +33,19 @@
 /* USER CODE BEGIN 0 */
 #include "lwip/apps/mdns.h"
 #include "lwip/apps/netbiosns.h"
+#include "lwip/dns.h"
 #include "plc_hal.h"
 
 static char g_lwip_hostname[16] = "duinos";
 static char g_lwip_netbios[16]  = "DUINOS";
 static uint8_t g_lwip_mdns_inited = 0U;
+static uint16_t g_lwip_mdnsPort = 0U;
+/* Address config last given to the netif: a save that leaves it alone must not restart DHCP
+ * or drop the address, which would abort every TCP connection. */
+static uint8_t    g_lwip_appliedMode = 0xFFU;
+static ip4_addr_t g_lwip_appliedIp;
+static ip4_addr_t g_lwip_appliedMask;
+static ip4_addr_t g_lwip_appliedGw;
 
 static void format_hostnames(const char *p_unitName)
 {
@@ -92,13 +100,36 @@ static void format_hostnames(const char *p_unitName)
   }
 }
 
-static void send_gratuitous_arp_cb(void *arg)
+/* Static mode has no DHCP-provided DNS server: use the gateway (usually the router's resolver)
+ * and 1.1.1.1 as the fallback. */
+static void set_static_dns(const ip4_addr_t *p_gw)
 {
-  struct netif *netif = (struct netif *)arg;
-  if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(*netif_ip4_addr(netif)))
+#if LWIP_DNS
+  ip_addr_t fallback;
+  IP_ADDR4(&fallback, 1U, 1U, 1U, 1U);
+  if (!ip4_addr_isany_val(*p_gw))
   {
-    etharp_gratuitous(netif);
+    ip_addr_t primary;
+    ip_addr_copy_from_ip4(primary, *p_gw);
+    dns_setserver(0U, &primary);
+    dns_setserver(1U, &fallback);
   }
+  else
+  {
+    dns_setserver(0U, &fallback);
+    dns_setserver(1U, NULL);
+  }
+#else
+  (void)p_gw;
+#endif
+}
+
+static void record_applied(uint8_t mode, const ip4_addr_t *p_ip, const ip4_addr_t *p_mask, const ip4_addr_t *p_gw)
+{
+  g_lwip_appliedMode = mode;
+  ip4_addr_copy(g_lwip_appliedIp, *p_ip);
+  ip4_addr_copy(g_lwip_appliedMask, *p_mask);
+  ip4_addr_copy(g_lwip_appliedGw, *p_gw);
 }
 
 static void init_mdns_netbios_cb(void *arg)
@@ -113,6 +144,7 @@ static void init_mdns_netbios_cb(void *arg)
   mdns_resp_init();
   mdns_resp_add_netif(netif, g_lwip_hostname, 255);
   mdns_resp_add_service(netif, g_lwip_hostname, "_maraprot", DNSSD_PROTO_TCP, port, 255, NULL, NULL);
+  g_lwip_mdnsPort = port;
   g_lwip_mdns_inited = 1U;
 }
 
@@ -126,43 +158,65 @@ static void apply_unit_config_cb(void *arg)
   }
 
   uint16_t port = (cfg->tcpPort != 0U) ? cfg->tcpPort : 5020U;
+  char oldName[sizeof(g_lwip_hostname)];
+  memcpy(oldName, g_lwip_hostname, sizeof(oldName));
   format_hostnames(cfg->unitName);
-  netif_set_hostname(netif, g_lwip_hostname);
-  netbiosns_set_name(g_lwip_netbios);
+  bool nameChanged = (strcmp(oldName, g_lwip_hostname) != 0);
+  if (nameChanged)
+  {
+    netif_set_hostname(netif, g_lwip_hostname);
+    netbiosns_set_name(g_lwip_netbios);
+  }
 
-#if LWIP_DHCP
-  dhcp_stop(netif);
-#endif
-
+  uint8_t mode = (cfg->ipMode == 1U) ? 1U : 0U;
   ip4_addr_t newIp, newMask, newGw;
-  if (cfg->ipMode == 1U)
+  if (mode == 1U)
   {
     IP4_ADDR(&newIp,   cfg->staticIp[0],   cfg->staticIp[1],   cfg->staticIp[2],   cfg->staticIp[3]);
     IP4_ADDR(&newMask, cfg->subnetMask[0], cfg->subnetMask[1], cfg->subnetMask[2], cfg->subnetMask[3]);
     IP4_ADDR(&newGw,   cfg->gateway[0],    cfg->gateway[1],    cfg->gateway[2],    cfg->gateway[3]);
-    netif_set_addr(netif, &newIp, &newMask, &newGw);
-    if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(newIp))
-    {
-      etharp_gratuitous(netif);
-    }
   }
   else
   {
     ip4_addr_set_zero(&newIp);
     ip4_addr_set_zero(&newMask);
     ip4_addr_set_zero(&newGw);
-    netif_set_addr(netif, &newIp, &newMask, &newGw);
+  }
+  bool addrChanged = (mode != g_lwip_appliedMode) ||
+                     (mode == 1U && (!ip4_addr_cmp(&newIp, &g_lwip_appliedIp) ||
+                                     !ip4_addr_cmp(&newMask, &g_lwip_appliedMask) ||
+                                     !ip4_addr_cmp(&newGw, &g_lwip_appliedGw)));
+  if (addrChanged)
+  {
 #if LWIP_DHCP
-    dhcp_start(netif);
+    dhcp_stop(netif);
 #endif
+    netif_set_addr(netif, &newIp, &newMask, &newGw);
+    if (mode == 1U)
+    {
+      set_static_dns(&newGw);
+      if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(newIp))
+      {
+        etharp_gratuitous(netif);
+      }
+    }
+#if LWIP_DHCP
+    else
+    {
+      dhcp_start(netif);
+    }
+#endif
+    record_applied(mode, &newIp, &newMask, &newGw);
   }
 
-  if (g_lwip_mdns_inited)
+  /* An address change alone is announced by mDNS's own netif callback. */
+  if (g_lwip_mdns_inited && (nameChanged || port != g_lwip_mdnsPort))
   {
     mdns_resp_remove_netif(netif);
     mdns_resp_add_netif(netif, g_lwip_hostname, 255);
     mdns_resp_add_service(netif, g_lwip_hostname, "_maraprot", DNSSD_PROTO_TCP, port, 255, NULL, NULL);
     mdns_resp_announce(netif);
+    g_lwip_mdnsPort = port;
   }
 }
 /* USER CODE END 0 */
@@ -213,6 +267,9 @@ void MX_LWIP_Init(void)
     gw.addr = 0;
   }
 
+  /* The tcpip thread already runs its timers: raw lwIP calls from here need the core lock. */
+  LOCK_TCPIP_CORE();
+
   /* add the network interface (IPv4/IPv6) with RTOS */
   netif_add(&gnetif, &ipaddr, &netmask, &gw, NULL, &ethernetif_init, &tcpip_input);
 
@@ -241,6 +298,13 @@ void MX_LWIP_Init(void)
     dhcp_start(&gnetif);
   }
 #endif /* LWIP_DHCP */
+  if (cfg != NULL && cfg->ipMode == 1U)
+  {
+    set_static_dns(&gw);
+  }
+  record_applied((cfg != NULL && cfg->ipMode == 1U) ? 1U : 0U, &ipaddr, &netmask, &gw);
+
+  UNLOCK_TCPIP_CORE();
 
 /* USER CODE BEGIN 3 */
   tcpip_callback(init_mdns_netbios_cb, &gnetif);
@@ -269,9 +333,10 @@ static void ethernet_link_status_updated(struct netif *netif)
   if (netif_is_up(netif))
   {
 /* USER CODE BEGIN 5 */
+  /* Runs in the tcpip thread: a blocking tcpip_callback() here could wait on its own mailbox. */
   if (netif_is_link_up(netif) && !ip4_addr_isany_val(*netif_ip4_addr(netif)))
   {
-    tcpip_callback(send_gratuitous_arp_cb, netif);
+    etharp_gratuitous(netif);
   }
 /* USER CODE END 5 */
   }

@@ -19,4 +19,5 @@ run test_ds18b20_bus "$ROOT/tests/host/test_ds18b20_bus.c" "$ROOT/Core/Src/ds18b
 run test_us_clock    "$ROOT/tests/host/test_us_clock.c"
 run test_mara_prot   "$ROOT/tests/host/test_mara_prot.c"
 run test_modbus_rtu  "$ROOT/tests/host/test_modbus_rtu.c"  "$ROOT/Core/Src/modbus_rtu.c"
+run test_net_parse   "$ROOT/tests/host/test_net_parse.c"   "$ROOT/Core/Src/net_parse.c"
 [ $fail -eq 0 ] && echo "ALL HOST TESTS PASSED" || { echo "HOST TESTS FAILED"; exit 1; }

@@ -11,8 +11,11 @@
 // Access control: read-only MaraProt opcodes are open. Writes and HMI upload need the unit
 // password in the X-Hmi-Pin header. The header is mandatory even with an empty password so that
 // a foreign web page cannot post to the PLC without a CORS preflight (which is never granted).
+// POSTs must also carry a Host header naming this unit (IP, hostname, hostname.local or the
+// NetBIOS name), so a DNS-rebinding page, which is same-origin, still cannot reach the API.
 
 #include "http_server.h"
+#include "net_parse.h"
 #include "num_fmt.h"
 #include "iwdg.h"
 #include "lwip/tcp.h"
@@ -34,6 +37,8 @@
 #define HTTP_IDLE_TIMEOUT_S      15U
 #define HTTP_PIN_MAX_FAILS       5U
 #define HTTP_PIN_LOCKOUT_MS      10000U
+#define HTTP_PIN_CLIENTS         4U      /* lockout is tracked per client IP */
+#define HTTP_REQUEST_TIMEOUT_S   10U     /* a started request must be complete by then */
 
 _Static_assert((HTTP_BODY_BYTES % 4U) == 0U, "body buffer must hold whole flash words");
 
@@ -85,7 +90,9 @@ typedef struct {
     bool             finReceived;
     bool             streamsFlash;
     bool             uploadGzip;
+    bool             hostOk;
     uint8_t          idleSec;
+    uint8_t          reqSec;
     uint16_t         headerTotal;
     uint16_t         lineLen;
     uint16_t         bodyLen;
@@ -108,8 +115,16 @@ static struct tcp_pcb *g_http_listenPcb;
 static HttpConn_t     *g_http_uploadConn;
 static volatile bool   g_http_ready;
 static bool            g_http_hmiValid;
-static uint8_t         g_http_pinFails;
-static uint32_t        g_http_pinLockUntilMs;
+
+typedef struct {
+    uint32_t ip;               /* 0 = free */
+    uint32_t lockUntilMs;
+    uint32_t lastMs;
+    uint8_t  fails;
+} HttpPinClient_t;
+
+/* Per client so that one host guessing PINs cannot lock everybody else out. */
+static HttpPinClient_t g_http_pinClients[HTTP_PIN_CLIENTS];
 
 static const char kFallbackPage[] =
     "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>PLC HMI</title></head>"
@@ -252,7 +267,9 @@ static void conn_reset_request(HttpConn_t *p_c)
     p_c->isPost         = false;
     p_c->closeAfter     = false;
     p_c->havePin        = false;
+    p_c->hostOk         = false;
     p_c->streamsFlash   = false;
+    p_c->reqSec         = 0U;
     p_c->headerTotal    = 0U;
     p_c->lineLen        = 0U;
     p_c->bodyLen        = 0U;
@@ -344,23 +361,53 @@ static bool send_pump(HttpConn_t *p_c)
 // Request handling
 // ---------------------------------------------------------------------------------------------
 
+// Entry for a client IP. When the table is full the least recently used entry is reused,
+// preferring one that is not locked out.
+static HttpPinClient_t *pin_client(uint32_t ip, uint32_t nowMs)
+{
+    HttpPinClient_t *p_victim = NULL;
+    bool victimLocked = true;
+    uint32_t victimAge = 0U;
+    for (uint8_t i = 0U; i < HTTP_PIN_CLIENTS; i++) {
+        HttpPinClient_t *p_e = &g_http_pinClients[i];
+        if (p_e->ip == ip) {
+            return p_e;
+        }
+        bool locked = (p_e->ip != 0U) && (p_e->fails >= HTTP_PIN_MAX_FAILS) &&
+                      ((int32_t)(nowMs - p_e->lockUntilMs) < 0);
+        uint32_t age = (p_e->ip == 0U) ? UINT32_MAX : (nowMs - p_e->lastMs);
+        if (p_victim == NULL || (victimLocked && !locked) || (locked == victimLocked && age > victimAge)) {
+            p_victim     = p_e;
+            victimLocked = locked;
+            victimAge    = age;
+        }
+    }
+    memset(p_victim, 0, sizeof(*p_victim));
+    p_victim->ip = ip;
+    return p_victim;
+}
+
 static bool pin_accept(HttpConn_t *p_c)
 {
-    if (!p_c->havePin) {
+    if (!p_c->havePin || p_c->p_pcb == NULL) {
         return false;
     }
-    if (g_http_pinFails >= HTTP_PIN_MAX_FAILS) {
-        if ((int32_t)(HAL_GetTick() - g_http_pinLockUntilMs) < 0) {
+    uint32_t nowMs = HAL_GetTick();
+    uint32_t ip = ip4_addr_get_u32(ip_2_ip4(&p_c->p_pcb->remote_ip));
+    HttpPinClient_t *p_e = pin_client((ip != 0U) ? ip : 1U, nowMs);
+    p_e->lastMs = nowMs;
+    if (p_e->fails >= HTTP_PIN_MAX_FAILS) {
+        if ((int32_t)(nowMs - p_e->lockUntilMs) < 0) {
             return false;
         }
-        g_http_pinFails = 0U;
+        p_e->fails = 0U;
     }
     if (PLC_HAL_CheckPassword(p_c->pin)) {
-        g_http_pinFails = 0U;
+        p_e->fails = 0U;
         return true;
     }
-    g_http_pinFails++;
-    g_http_pinLockUntilMs = HAL_GetTick() + HTTP_PIN_LOCKOUT_MS;
+    p_e->fails++;
+    p_e->lockUntilMs = nowMs + HTTP_PIN_LOCKOUT_MS;
     return false;
 }
 
@@ -410,6 +457,10 @@ static void begin_upload(HttpConn_t *p_c)
 
 static void headers_complete(HttpConn_t *p_c)
 {
+    if (p_c->isPost && !p_c->hostOk) {
+        respond_error(p_c, "403 Forbidden");
+        return;
+    }
     if (p_c->isGet && p_c->route == ROUTE_PAGE) {
         handle_page(p_c);
     } else if (p_c->isPost && p_c->route == ROUTE_MARA) {
@@ -512,6 +563,12 @@ static void parse_header_line(HttpConn_t *p_c)
         if (strncasecmp(p_val, "close", 5U) == 0) {
             p_c->closeAfter = true;
         }
+    } else if ((p_val = header_value(p_c->line, "Host")) != NULL && p_c->p_pcb != NULL) {
+        char ipStr[IP4ADDR_STRLEN_MAX];
+        const struct netif *p_netif = netif_default;
+        ip4addr_ntoa_r(ip_2_ip4(&p_c->p_pcb->local_ip), ipStr, (int)sizeof(ipStr));
+        p_c->hostOk = NETP_HostAllowed(p_val, ipStr,
+                                       (p_netif != NULL) ? netif_get_hostname(p_netif) : NULL);
     }
 }
 
@@ -771,10 +828,14 @@ static err_t on_poll(void *p_arg, struct tcp_pcb *p_pcb)
     if (p_c == NULL) {
         return ERR_OK;
     }
+    bool inRequest = (p_c->state == HC_REQ_LINE && p_c->headerTotal > 0U) ||
+                     p_c->state == HC_HEADERS || p_c->state == HC_BODY;
     if (p_c->state == HC_CLOSING) {
         conn_close(p_c);
     } else if (p_c->jobState == JOB_NONE && ++p_c->idleSec >= HTTP_IDLE_TIMEOUT_S) {
         conn_close(p_c);
+    } else if (inRequest && p_c->jobState == JOB_NONE && ++p_c->reqSec >= HTTP_REQUEST_TIMEOUT_S) {
+        conn_close(p_c);   /* trickling a byte now and then must not hold a slot for hours */
     } else {
         http_run(p_c);
     }

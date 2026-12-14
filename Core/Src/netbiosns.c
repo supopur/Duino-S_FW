@@ -247,11 +247,14 @@ netbiosns_name_decode(char *name_enc, char *name_dec, int name_dec_len)
   char  cnbname;
   int   idx = 0;
 
-  LWIP_UNUSED_ARG(name_dec_len);
-
+  if (name_dec_len > 0) {
+    name_dec[0] = '\0';   /* the caller compares it even when decoding fails */
+  }
   /* Start decoding netbios name. */
   pname  = name_enc;
-  for (;;) {
+  /* Stop at the end of the 32-byte encoded name: a name of 'A's must not read on into the
+   * rest of the packet. */
+  while ((pname - name_enc) < (NETBIOS_NAME_LEN * 2)) {
     /* Every two characters of the first level-encoded name
      * turn into one character in the decoded name. */
     cname = *pname;
@@ -283,6 +286,9 @@ netbiosns_name_decode(char *name_enc, char *name_dec, int name_dec_len)
       /* Yes - store the character. */
       name_dec[idx++] = (cnbname != ' ' ? cnbname : '\0');
     }
+  }
+  if (idx < name_dec_len) {
+    name_dec[idx] = '\0';
   }
 
   return 0;

@@ -31,6 +31,7 @@
 #include "cmsis_os.h"
 #include "lwip/tcpip.h"
 #include "eth_link_wd.h"
+#include "lwip/priv/tcp_priv.h"
 
 /* Within 'USER CODE' section, code will be kept by default at each generation */
 /* USER CODE BEGIN 0 */
@@ -111,6 +112,22 @@ static volatile uint32_t g_eth_rx_proof   = 0U;   /* ARP/DHCP replies: proof our
 EthLinkWd_t g_eth_link_wd;                        /* state + stats, readable over SWD */
 volatile uint32_t g_eth_tx_kicks = 0U;           /* stalled TX DMA restarts, readable over SWD */
 static void eth_link_loop(struct netif *netif) __attribute__((noreturn));
+static volatile uint8_t s_ooseq_free_posted = 0U;
+
+/* RX buffers are not PBUF_POOL, so lwIP's own "pool empty: drop ooseq" never runs. Do it here
+ * when the RX pool runs dry, so queued out-of-order segments cannot stop all reception. */
+static void eth_rx_pool_empty_cb(void *arg)
+{
+  (void)arg;
+  s_ooseq_free_posted = 0U;
+  for (struct tcp_pcb *pcb = tcp_active_pcbs; pcb != NULL; pcb = pcb->next)
+  {
+    if (pcb->ooseq != NULL)
+    {
+      tcp_free_ooseq(pcb);
+    }
+  }
+}
 
 static void eth_send_gw_arp_cb(void *arg)
 {
@@ -908,6 +925,14 @@ void HAL_ETH_RxAllocateCallback(uint8_t **buff)
   {
     RxAllocStatus = RX_ALLOC_ERROR;
     *buff = NULL;
+    if (s_ooseq_free_posted == 0U)
+    {
+      s_ooseq_free_posted = 1U;
+      if (tcpip_try_callback(eth_rx_pool_empty_cb, NULL) != ERR_OK)
+      {
+        s_ooseq_free_posted = 0U;
+      }
+    }
   }
 /* USER CODE END HAL ETH RxAllocateCallback */
 }

@@ -1,6 +1,7 @@
 // Lightweight opt-in LwIP UDP SNTP client (RFC 4330, port 123).
 
 #include "sntp_client.h"
+#include "net_parse.h"
 #include "lwip.h"
 #include "lwip/dns.h"
 #include "lwip/ip_addr.h"
@@ -12,75 +13,118 @@
 extern struct netif gnetif;
 
 #define SNTP_PORT                123U
-#define SNTP_PACKET_BYTES        48U
-#define SNTP_UNIX_EPOCH_DELTA    2208988800ULL
+#define SNTP_PACKET_BYTES        NETP_SNTP_PACKET_BYTES
 #define SNTP_SYNC_INTERVAL_MS    3600000U /* 1 hour */
 #define SNTP_RETRY_INTERVAL_MS   30000U   /* 30 s retry on failure */
+#define SNTP_RTC_RETRY_MS        5000U    /* reply was good but the RTC write failed */
+#define SNTP_PORT_TRIES          4U
 
 static bool            g_sntp_enabled     = false;
 static char            g_sntp_host[32]    = "pool.ntp.org";
 static SntpSetRtcFn_t  g_sntp_setRtcFn    = NULL;
-static struct udp_pcb *g_sntp_pcb         = NULL;
 static volatile bool   g_sntp_syncDone    = false;
 static volatile bool   g_sntp_inFlight    = false;
+static volatile bool   g_sntp_retrySoon   = false;
 static uint32_t        g_sntp_nextPollMs  = 0U;
+
+/* tcpip thread only. A reply counts only while a request is outstanding, from the server we
+ * asked, to the port we sent from, echoing the random transmit timestamp we sent. */
+static struct udp_pcb *g_sntp_pcb         = NULL;
+static bool            g_sntp_pending     = false;
+static ip_addr_t       g_sntp_serverIp;
+static uint8_t         g_sntp_nonce[8];
+
+static void sntp_drop_pcb(void)
+{
+    if (g_sntp_pcb != NULL) {
+        udp_remove(g_sntp_pcb);
+        g_sntp_pcb = NULL;
+    }
+    g_sntp_pending = false;
+}
 
 static void sntp_udp_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p,
                           const ip_addr_t *addr, u16_t port)
 {
     (void)arg;
-    (void)pcb;
-    (void)addr;
-    (void)port;
-    if (p != NULL) {
-        if (p->tot_len >= SNTP_PACKET_BYTES) {
-            uint8_t buf[SNTP_PACKET_BYTES];
-            pbuf_copy_partial(p, buf, SNTP_PACKET_BYTES, 0U);
-            uint8_t mode = buf[0] & 0x07U;
-            uint8_t stratum = buf[1];
-            if ((mode == 4U || mode == 5U) && stratum > 0U && stratum < 16U) {
-                uint32_t ntpSec = ((uint32_t)buf[40] << 24) |
-                                  ((uint32_t)buf[41] << 16) |
-                                  ((uint32_t)buf[42] << 8)  |
-                                  ((uint32_t)buf[43]);
-                if ((uint64_t)ntpSec > SNTP_UNIX_EPOCH_DELTA) {
-                    int64_t unixSec = (int64_t)((uint64_t)ntpSec - SNTP_UNIX_EPOCH_DELTA);
-                    if (g_sntp_setRtcFn != NULL) {
-                        g_sntp_setRtcFn(unixSec);
-                    }
-                    g_sntp_syncDone = true;
-                }
-            }
-        }
-        pbuf_free(p);
+    if (p == NULL) {
+        return;
+    }
+    int64_t unixSec = 0;
+    bool ok = g_sntp_pending && pcb == g_sntp_pcb && addr != NULL &&
+              ip_addr_cmp(addr, &g_sntp_serverIp) && port == SNTP_PORT &&
+              p->tot_len >= SNTP_PACKET_BYTES;
+    if (ok) {
+        uint8_t buf[SNTP_PACKET_BYTES];
+        pbuf_copy_partial(p, buf, SNTP_PACKET_BYTES, 0U);
+        ok = NETP_SntpCheckReply(buf, g_sntp_nonce, &unixSec);
+    }
+    pbuf_free(p);
+    if (!ok) {
+        return;   /* not our answer: keep waiting for it */
+    }
+    sntp_drop_pcb();
+    if (g_sntp_setRtcFn != NULL && !g_sntp_setRtcFn(unixSec)) {
+        g_sntp_syncDone  = false;
+        g_sntp_retrySoon = true;   /* e.g. HAL busy: try again in seconds, not in an hour */
+    } else {
+        g_sntp_syncDone = true;
     }
     g_sntp_inFlight = false;
 }
 
+/* A fresh pcb on a random local port for every request, so a spoofer has to guess the port as
+ * well as the 64-bit nonce. */
+static bool sntp_open_pcb(void)
+{
+    sntp_drop_pcb();
+    g_sntp_pcb = udp_new();
+    if (g_sntp_pcb == NULL) {
+        return false;
+    }
+    err_t err = ERR_USE;
+    for (uint8_t i = 0U; i < SNTP_PORT_TRIES && err != ERR_OK; i++) {
+        u16_t port = (u16_t)(0xC000U | ((uint32_t)LWIP_RAND() & 0x3FFFU));
+        err = udp_bind(g_sntp_pcb, IP_ADDR_ANY, port);
+    }
+    if (err != ERR_OK && udp_bind(g_sntp_pcb, IP_ADDR_ANY, 0U) != ERR_OK) {
+        sntp_drop_pcb();
+        return false;
+    }
+    udp_recv(g_sntp_pcb, sntp_udp_recv, NULL);
+    return true;
+}
+
 static void sntp_send_request_to_ip(const ip_addr_t *ipaddr)
 {
-    if (ipaddr == NULL || ip_addr_isany(ipaddr)) {
+    if (ipaddr == NULL || ip_addr_isany(ipaddr) || !sntp_open_pcb()) {
         g_sntp_inFlight = false;
         return;
     }
-    if (g_sntp_pcb == NULL) {
-        g_sntp_pcb = udp_new();
-        if (g_sntp_pcb == NULL) {
-            g_sntp_inFlight = false;
-            return;
-        }
-        udp_recv(g_sntp_pcb, sntp_udp_recv, NULL);
+    if (udp_connect(g_sntp_pcb, ipaddr, SNTP_PORT) != ERR_OK) {
+        sntp_drop_pcb();
+        g_sntp_inFlight = false;
+        return;
     }
 
     struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, SNTP_PACKET_BYTES, PBUF_RAM);
     if (p == NULL) {
+        sntp_drop_pcb();
         g_sntp_inFlight = false;
         return;
     }
     uint8_t *payload = (uint8_t *)p->payload;
     memset(payload, 0, SNTP_PACKET_BYTES);
     payload[0] = 0x23U; /* LI=0, VN=4, Mode=3 (Client) */
-    if (udp_sendto(g_sntp_pcb, p, ipaddr, SNTP_PORT) != ERR_OK) {
+    for (uint8_t i = 0U; i < sizeof(g_sntp_nonce); i += 4U) {
+        uint32_t r = (uint32_t)LWIP_RAND();
+        memcpy(&g_sntp_nonce[i], &r, 4U);
+    }
+    memcpy(&payload[40], g_sntp_nonce, sizeof(g_sntp_nonce));   /* transmit timestamp */
+    ip_addr_copy(g_sntp_serverIp, *ipaddr);
+    g_sntp_pending = true;
+    if (udp_send(g_sntp_pcb, p) != ERR_OK) {
+        sntp_drop_pcb();
         g_sntp_inFlight = false;
     }
     pbuf_free(p);
@@ -100,6 +144,7 @@ static void sntp_dns_found_cb(const char *name, const ip_addr_t *ipaddr, void *a
 static void sntp_start_sync_cb(void *arg)
 {
     (void)arg;
+    sntp_drop_pcb();   /* an unanswered older request is abandoned */
     if (!g_sntp_enabled || g_sntp_host[0] == '\0') {
         g_sntp_inFlight = false;
         return;
@@ -144,14 +189,19 @@ void SNTP_Client_Poll(uint32_t nowMs)
     if (!g_sntp_enabled) {
         return;
     }
+    if (g_sntp_retrySoon) {
+        g_sntp_retrySoon  = false;
+        g_sntp_nextPollMs = nowMs + SNTP_RTC_RETRY_MS;
+        return;
+    }
     if (g_sntp_nextPollMs != 0U && (int32_t)(nowMs - g_sntp_nextPollMs) < 0) {
         return;
     }
-    if (g_sntp_inFlight) {
-        /* Timeout stuck request after 10s */
-        g_sntp_inFlight = false;
+    /* A request still in flight here was never answered; the next one replaces it. */
+    if (tcpip_try_callback(sntp_start_sync_cb, NULL) != ERR_OK) {
+        g_sntp_nextPollMs = nowMs + 1000U;   /* mailbox full: retry soon without blocking */
+        return;
     }
     g_sntp_inFlight   = true;
     g_sntp_nextPollMs = nowMs + (g_sntp_syncDone ? SNTP_SYNC_INTERVAL_MS : SNTP_RETRY_INTERVAL_MS);
-    tcpip_callback(sntp_start_sync_cb, NULL);
 }

@@ -1156,6 +1156,11 @@ mdns_read_answer(struct mdns_packet *pkt, struct mdns_answer *answer)
     }
     pkt->parse_offset += copied;
     answer->rd_length = lwip_ntohs(field16);
+    /* Data past the packet end would also wrap the u16 offset back into the packet and make
+     * the caller re-parse the same record up to 65k times. */
+    if ((u32_t)pkt->parse_offset + answer->rd_length > pkt->pbuf->tot_len) {
+      return ERR_VAL;
+    }
 
     answer->rd_offset = pkt->parse_offset;
     pkt->parse_offset += answer->rd_length;

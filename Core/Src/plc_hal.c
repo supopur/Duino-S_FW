@@ -201,6 +201,7 @@ static char              g_plc_hal_password[PROT_MAX_PASSWORD_BYTES + 1U] = "adm
 static bool              g_plc_hal_unitConfigLoaded = false;
 static bool              g_plc_hal_netCfgPending = false;
 static uint32_t          g_plc_hal_netCfgApplyTickMs = 0U;
+static volatile bool     g_plc_hal_stationIdSavePending = false;
 
 static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec);
 
@@ -3251,6 +3252,7 @@ static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     if (p_cfg == NULL) {
         return false;
     }
+    const ProtUnitConfig_t oldCfg = g_plc_hal_unitConfig;
     uint8_t preservedCommMode = g_plc_hal_unitConfig.commMode;
     g_plc_hal_unitConfig = *p_cfg;
     g_plc_hal_unitConfig.commMode = preservedCommMode;
@@ -3289,7 +3291,16 @@ static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     rec.crc32  = unit_config_crc32(&rec);
     bool saved = eeprom_update_record(PLC_HAL_EEPROM_CFG_ADDR, &rec, sizeof(rec));
 
-    if (PLC_HAL_IsEthMode()) {
+    /* Re-applying restarts DHCP or rebinds, which drops every TCP connection (including the
+     * MaraProt session that sent this save): only do it when a network field changed. */
+    const ProtUnitConfig_t *p_new = &g_plc_hal_unitConfig;
+    bool netChanged = (oldCfg.ipMode != p_new->ipMode) ||
+                      (memcmp(oldCfg.staticIp, p_new->staticIp, sizeof(oldCfg.staticIp)) != 0) ||
+                      (memcmp(oldCfg.subnetMask, p_new->subnetMask, sizeof(oldCfg.subnetMask)) != 0) ||
+                      (memcmp(oldCfg.gateway, p_new->gateway, sizeof(oldCfg.gateway)) != 0) ||
+                      (oldCfg.tcpPort != p_new->tcpPort) ||
+                      (strncmp(oldCfg.unitName, p_new->unitName, sizeof(oldCfg.unitName)) != 0);
+    if (netChanged && PLC_HAL_IsEthMode()) {
         g_plc_hal_netCfgPending     = true;
         g_plc_hal_netCfgApplyTickMs = HAL_GetTick() + 150U;
     }
@@ -3309,10 +3320,15 @@ static bool hal_set_station_id(uint8_t stationId)
     if (stationId < 1U || stationId > 247U) {
         return false;
     }
+    if (stationId == g_plc_hal_unitConfig.stationId) {
+        return true;   /* SET_INFO fires on every rising edge: nothing to save */
+    }
     g_plc_hal_unitConfig.stationId      = stationId;
     g_plc_hal_prot.unitConfig.stationId = stationId;
     g_plc_hal_rs485Prot.unitConfig.stationId = stationId;
-    return hal_unit_config_saved(&g_plc_hal_unitConfig, g_plc_hal_password);
+    /* Called from the VM task: the EEPROM write runs later in the protocol task. */
+    g_plc_hal_stationIdSavePending = true;
+    return true;
 }
 
 static void force_safe_outputs(void);
@@ -3559,6 +3575,11 @@ void PLC_HAL_PollProtocol(void)
 {
     poll_comm_mode_switch();
     HTTP_Server_Poll();
+
+    if (g_plc_hal_stationIdSavePending) {
+        g_plc_hal_stationIdSavePending = false;
+        hal_unit_config_saved(&g_plc_hal_unitConfig, NULL);   /* password unchanged */
+    }
 
     if (g_plc_hal_netCfgPending && ((int32_t)(HAL_GetTick() - g_plc_hal_netCfgApplyTickMs) >= 0)) {
         g_plc_hal_netCfgPending = false;
