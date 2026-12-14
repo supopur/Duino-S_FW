@@ -630,7 +630,10 @@ static void step_pid_ex(VmInstance_t *p_vm, uint8_t flags, uint8_t enabled,
         p_st->prevErr = effErr;
         saturated    = (manVal <= lo || manVal >= hi);
     } else {
-        float delta = derivOnErr ? (effErr - p_st->prevErr) : -(pv - p_st->prevPV);
+        /* For Direct action (rawErr = PV - SP), d(effErr)/dt at constant SP is +d(PV)/dt;
+         * equivalently, apply the action sign (-1 for Direct, +1 for Reverse) to -d(PV)/dt. */
+        float measDelta = directAction ? (pv - p_st->prevPV) : -(pv - p_st->prevPV);
+        float delta     = derivOnErr ? (effErr - p_st->prevErr) : measDelta;
         if (tfSec > 1e-5f) {
             p_st->dTerm = ((tfSec * p_st->dTerm) + (kdEff * delta)) / (tfSec + dt_s);
         } else {
@@ -985,11 +988,11 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
         return VM_OK;
     }
 
-    /* FirstScan is per thread: true on this thread's first step after a load or reset. */
-    bool firstScan = (p_vm->threadSteps[threadId] == 0U);
-    if (p_vm->threadSteps[threadId] != UINT32_MAX) {
-        p_vm->threadSteps[threadId]++;
-    }
+    /* FirstScan is per thread: true on this thread's first step after a load or reset.
+     * Keep bit 31 latched once reached so wrapping past 2^31 never lands on 0 and re-triggers FirstScan. */
+    uint32_t threadScan = p_vm->threadSteps[threadId];
+    bool     firstScan  = (threadScan == 0U);
+    p_vm->threadSteps[threadId] = (threadScan == UINT32_MAX) ? 0x80000000U : (threadScan + 1U);
     uint32_t prevPc = pc;
 
     uint32_t start_us = (p_vm->hal.time_micros != NULL) ? p_vm->hal.time_micros() : 0U;
@@ -2443,8 +2446,8 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 uint16_t stnSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
                 uint16_t estSlot = read_u16_le(&p_vm->imageBuf[pc + 14U]);
                 uint16_t upSlot  = read_u16_le(&p_vm->imageBuf[pc + 16U]);
-                /* 31 bits: wraps to 0 after 2^31 steps (~54 days) instead of going negative */
-                write_int(p_vm, dst, (int32_t)(p_vm->scanCount & 0x7FFFFFFFU));
+                /* 31 bits per thread: wraps to 0 after 2^31 steps (~54 days at 5 ms) instead of going negative */
+                write_int(p_vm, dst, (int32_t)(threadScan & 0x7FFFFFFFU));
                 if (srcA != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, srcA, firstScan ? 1U : 0U); }
                 if (tckSlot != VM_SLOT_ALWAYS_ENABLED) { write_int(p_vm, tckSlot, (int32_t)dt_ms); }
                 if (estSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, estSlot, p_vm->estopActive ? 1U : 0U); }
