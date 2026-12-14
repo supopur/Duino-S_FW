@@ -65,6 +65,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/i2c_lite.c
     Core/Src/mara_vm.c
     Core/Src/mara_prot.c
+    Core/Src/mara_crypto.c
     Core/Src/mdns.c
     Core/Src/modbus_rtu.c
     Core/Src/mqtt_pub.c

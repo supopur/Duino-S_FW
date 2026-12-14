@@ -1,5 +1,5 @@
 /* Host tests for the MaraProt session, auth, RS485 and watch logic (Core/Src/mara_prot.c).
- * The .c file is included so the tests can use its SHA-256 helper to build login proofs. */
+ * The .c file is included so the tests can reach its static helpers. */
 #include "../../Core/Src/mara_prot.c"
 #include "test.h"
 
@@ -99,8 +99,8 @@ static int req(ProtInstance_t *p, uint8_t op, const uint8_t *pl, uint16_t len)
 static void proof_for(const char *pw, const uint8_t ch[16], uint8_t out[32])
 {
     uint8_t key[32];
-    sha256_two((const uint8_t *)pw, (uint16_t)strlen(pw), ch, 16U, key);
-    sha256_two(key, 32U, ch, 16U, out);
+    MaraSha256_Two((const uint8_t *)pw, (uint16_t)strlen(pw), ch, 16U, key);
+    MaraSha256_Two(key, 32U, ch, 16U, out);
 }
 
 /* AUTH_CHALLENGE then AUTH_VERIFY with the given password; returns the verify status. */
