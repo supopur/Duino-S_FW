@@ -3,7 +3,7 @@
 //   GET  /          Web HMI from flash sector 7 (or a built-in placeholder page)
 //   GET  /api/nonce Issue a single-use 16-byte nonce for X-Admin-Auth (valid 30 s)
 //   POST /api/mara  One binary MaraProt frame in, one frame out
-//   POST /api/hmi   Replace the Web HMI stored in sector 7 (requires X-Admin-Auth)
+//   POST /api/hmi   Replace the Web HMI stored in sector 7 (requires X-Admin-Auth and X-Body-Sha256)
 //
 // Sockets are parsed and written in tcpip_thread. Anything touching the VM or flash is queued
 // as a per-connection job and executed by HTTP_Server_Poll() in the protocol task, the same
@@ -96,6 +96,9 @@ typedef struct {
     bool             havePin;
     bool             haveAdminAuth;
     bool             adminAuthMalformed;
+    bool             haveBodySha256;
+    bool             bodySha256Malformed;
+    bool             lineTruncated;
     bool             finReceived;
     bool             streamsFlash;
     bool             uploadGzip;
@@ -115,6 +118,7 @@ typedef struct {
     uint32_t         txRemaining;
     uint8_t          adminNonce[HTTP_AUTH_NONCE_BYTES];
     uint8_t          adminMac[HTTP_AUTH_MAC_BYTES];
+    uint8_t          bodySha256[MARA_SHA256_BYTES];
     char             pin[PROT_MAX_PASSWORD_BYTES + 2U];
     char             line[HTTP_LINE_BYTES];
     char             hdr[HTTP_HDR_BYTES];
@@ -282,6 +286,9 @@ static void conn_reset_request(HttpConn_t *p_c)
     p_c->havePin            = false;
     p_c->haveAdminAuth      = false;
     p_c->adminAuthMalformed = false;
+    p_c->haveBodySha256     = false;
+    p_c->bodySha256Malformed = false;
+    p_c->lineTruncated      = false;
     p_c->hostOk             = false;
     p_c->streamsFlash       = false;
     p_c->reqSec             = 0U;
@@ -295,6 +302,7 @@ static void conn_reset_request(HttpConn_t *p_c)
     p_c->pin[0]             = '\0';
     memset(p_c->adminNonce, 0, sizeof(p_c->adminNonce));
     memset(p_c->adminMac, 0, sizeof(p_c->adminMac));
+    memset(p_c->bodySha256, 0, sizeof(p_c->bodySha256));
     p_c->state              = HC_REQ_LINE;
 }
 
@@ -513,11 +521,11 @@ static void handle_page(HttpConn_t *p_c)
 
 static void begin_upload(HttpConn_t *p_c)
 {
-    if (!p_c->haveAdminAuth) {
+    if (!p_c->haveAdminAuth || !p_c->haveBodySha256) {
         respond_error(p_c, "401 Unauthorized");
         return;
     }
-    if (p_c->adminAuthMalformed) {
+    if (p_c->adminAuthMalformed || p_c->bodySha256Malformed) {
         respond_error(p_c, "403 Forbidden");
         return;
     }
@@ -534,7 +542,8 @@ static void begin_upload(HttpConn_t *p_c)
         return;
     }
     const char *p_err = "403 Forbidden";
-    if (!admin_consume_nonce(p_c, &p_err)) {
+    if (!admin_consume_nonce(p_c, &p_err) ||
+        !admin_verify_mac(p_c, "POST", "/api/hmi", p_c->bodySha256)) {
         respond_error(p_c, p_err);
         return;
     }
@@ -585,6 +594,20 @@ static void mara_frame_complete(HttpConn_t *p_c)
         respond_error(p_c, "400 Bad Request");
         return;
     }
+    uint8_t bodyHash[MARA_SHA256_BYTES];
+    bool haveHash = false;
+    if (p_c->haveBodySha256) {
+        if (p_c->bodySha256Malformed) {
+            respond_error(p_c, "403 Forbidden");
+            return;
+        }
+        MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+        haveHash = true;
+        if (!HTTP_AuthBodySha256Equal(p_c->bodySha256, bodyHash)) {
+            respond_error(p_c, "403 Forbidden");
+            return;
+        }
+    }
     HttpMaraAccess_t access = HTTP_AuthClassifyOpcode(p_f[6]);
     if (access == HTTP_MARA_DENY) {
         /* Program upload, UNIT_CONFIG_EXT, DFU etc. stay off HTTP. */
@@ -594,8 +617,9 @@ static void mara_frame_complete(HttpConn_t *p_c)
     if (access == HTTP_MARA_OPERATOR) {
         if (p_c->haveAdminAuth) {
             const char *p_err = "403 Forbidden";
-            uint8_t bodyHash[MARA_SHA256_BYTES];
-            MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+            if (!haveHash) {
+                MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+            }
             if (!admin_consume_nonce(p_c, &p_err) ||
                 !admin_verify_mac(p_c, "POST", "/api/mara", bodyHash)) {
                 respond_error(p_c, "403 Forbidden");
@@ -611,8 +635,9 @@ static void mara_frame_complete(HttpConn_t *p_c)
             respond_error(p_c, p_err);
             return;
         }
-        uint8_t bodyHash[MARA_SHA256_BYTES];
-        MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+        if (!haveHash) {
+            MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+        }
         if (!admin_verify_mac(p_c, "POST", "/api/mara", bodyHash)) {
             respond_error(p_c, "403 Forbidden");
             return;
@@ -660,7 +685,7 @@ static const char *header_value(const char *p_line, const char *p_name)
     return p_line;
 }
 
-static void parse_header_line(HttpConn_t *p_c)
+static void parse_header_line(HttpConn_t *p_c, bool truncated)
 {
     const char *p_val;
     if ((p_val = header_value(p_c->line, "Content-Length")) != NULL) {
@@ -671,7 +696,10 @@ static void parse_header_line(HttpConn_t *p_c)
         p_c->havePin = true;
     } else if ((p_val = header_value(p_c->line, "X-Admin-Auth")) != NULL) {
         p_c->haveAdminAuth      = true;
-        p_c->adminAuthMalformed = !HTTP_AuthParseHeader(p_val, p_c->adminNonce, p_c->adminMac);
+        p_c->adminAuthMalformed = truncated || !HTTP_AuthParseHeader(p_val, p_c->adminNonce, p_c->adminMac);
+    } else if ((p_val = header_value(p_c->line, "X-Body-Sha256")) != NULL) {
+        p_c->haveBodySha256      = true;
+        p_c->bodySha256Malformed = truncated || !HTTP_AuthParseBodySha256(p_val, p_c->bodySha256);
     } else if ((p_val = header_value(p_c->line, "Connection")) != NULL) {
         if (strncasecmp(p_val, "close", 5U) == 0) {
             p_c->closeAfter = true;
@@ -700,6 +728,8 @@ static void http_run(HttpConn_t *p_c)
                 if (++p_c->headerTotal > HTTP_MAX_HEADER_TOTAL) {
                     respond_error(p_c, "431 Headers Too Large");
                 } else if (ch == '\n') {
+                    bool truncated = p_c->lineTruncated;
+                    p_c->lineTruncated = false;
                     p_c->line[p_c->lineLen] = '\0';
                     p_c->lineLen = 0U;
                     if (p_c->state == HC_REQ_LINE) {
@@ -710,10 +740,14 @@ static void http_run(HttpConn_t *p_c)
                     } else if (p_c->line[0] == '\0') {
                         headers_complete(p_c);
                     } else {
-                        parse_header_line(p_c);
+                        parse_header_line(p_c, truncated);
                     }
-                } else if (ch != '\r' && p_c->lineLen < (HTTP_LINE_BYTES - 1U)) {
-                    p_c->line[p_c->lineLen++] = ch;
+                } else if (ch != '\r') {
+                    if (p_c->lineLen < (HTTP_LINE_BYTES - 1U)) {
+                        p_c->line[p_c->lineLen++] = ch;
+                    } else {
+                        p_c->lineTruncated = true;
+                    }
                 }
                 break;
             }
@@ -842,7 +876,7 @@ static void job_done_cb(void *p_arg)
                 if (p_c->bodyReceived >= p_c->contentLen) {
                     uint8_t bodyHash[MARA_SHA256_BYTES];
                     MaraSha256_Final(&g_http_uploadSha, bodyHash);
-                    if (!admin_verify_mac(p_c, "POST", "/api/hmi", bodyHash)) {
+                    if (!HTTP_AuthBodySha256Equal(p_c->bodySha256, bodyHash)) {
                         g_http_uploadConn = NULL;
                         respond_error(p_c, "403 Forbidden");
                     } else {

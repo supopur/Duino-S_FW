@@ -424,7 +424,7 @@ In Ethernet mode the Web HMI server serves:
 - `GET /` (or `/index.html`): Web HMI from flash sector 7 (or built-in fallback page).
 - `GET /api/nonce`: returns `200 OK` (`application/json`) `{"nonce":"<32 hex chars>"}` — `16` random bytes, single-use, valid for `30` s, at most `8` outstanding (oldest evicted when full).
 - `POST /api/mara`: executes one MaraProt frame (`application/octet-stream`); response body is the response frame. The body length must equal `12 + payloadLen`, and encrypted frames (`PROT_FLAG_ENCRYPTED`) are rejected (`400 Bad Request`). There is no MaraProt session/login on HTTP (`GET_INFO` reports `transportKind = 1` TCP/IP; frames with `PROT_FLAG_RESPONSE` return `400`).
-- `POST /api/hmi`: replaces the Web HMI stored in flash sector 7 (requires `X-Admin-Auth`).
+- `POST /api/hmi`: replaces the Web HMI stored in flash sector 7 (requires `X-Admin-Auth` and `X-Body-Sha256`).
 
 All `POST` requests must carry a `Host` header matching this unit (IPv4 address, hostname, `hostname.local`, or NetBIOS name, with optional port); otherwise the server responds `403 Forbidden` to prevent DNS rebinding.
 
@@ -458,7 +458,23 @@ mac = HMAC-SHA256(key, msg)
 - `SHA-256(body)`: raw `32`-byte SHA-256 digest of the exact HTTP request body.
 - Missing `X-Admin-Auth` returns `401 Unauthorized`. Malformed header, unknown/expired/reused nonce, or wrong MAC returns `403 Forbidden`. Wrong MACs share the `5`-failure / `10`-s per-IP lockout.
 
-#### Worked Example (`X-Admin-Auth`)
+### Body Digest Header (`X-Body-Sha256`) and `POST /api/hmi` Order of Checks
+Because `POST /api/hmi` streams up to `128` KB directly into flash sector 7 without buffering the whole body in RAM, the client must declare the body digest up front:
+```
+X-Body-Sha256: <sha256_hex_64>
+```
+- `<sha256_hex_64>` is `64` hex characters (lowercase preferred; uppercase accepted) encoding the `32`-byte SHA-256 digest of the full request body.
+- On `POST /api/mara`, `X-Body-Sha256` is optional; if present, it must parse as `64` hex characters and match the SHA-256 of the buffered body (`403 Forbidden` otherwise).
+- On `POST /api/hmi`, `X-Body-Sha256` is mandatory and checks run in this order **before** erasing flash sector 7:
+  1. `Host` header matches this unit (`403 Forbidden` otherwise).
+  2. Both `X-Admin-Auth` and `X-Body-Sha256` are present (`401 Unauthorized` if either is missing; nothing consumed or erased).
+  3. Both headers parse cleanly (`403 Forbidden` if either is malformed or truncated; nothing erased).
+  4. `Content-Length` is `1 .. HMI_MAX_BYTES` (`411 Length Required` / `413 Payload Too Large`) and no upload is already in progress (`503 Busy`).
+  5. Client IP is not locked out, the nonce in `X-Admin-Auth` is valid and single-use (consumed), and the MAC verifies against the **declared** `X-Body-Sha256` digest (`403 Forbidden` on failure, nothing erased; a bad MAC counts toward the `5`-failure / `10`-s lockout).
+  6. Only now is flash sector 7 erased and the body streamed into flash while computing its running SHA-256.
+  7. After all `Content-Length` bytes arrive, the running SHA-256 is compared against the declared `X-Body-Sha256` digest in constant time. On mismatch, the server responds `403 Forbidden` and does not finalize the HMI flash header.
+
+#### Worked Example (`X-Admin-Auth` on `POST /api/mara`)
 Suppose `adminPassword = "admin"`, `GET /api/nonce` returned `{"nonce":"00112233445566778899aabbccddeeff"}`, and the client sends `POST /api/mara` with a `12`-byte body `4d5010000100010000009f19` (a `PING` frame with `seqId = 1`):
 1. `nonce_bytes_16` = `00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff`
 2. `key = SHA-256("admin" || nonce_bytes_16)` = `4dd02ca6ffe8c7686e6ebd208f3a054f354ab7818a8ffbed71313309a33c622a`
@@ -467,3 +483,14 @@ Suppose `adminPassword = "admin"`, `GET /api/nonce` returned `{"nonce":"00112233
 5. `mac = HMAC-SHA256(key, msg)` = `31790e496a6ad89f2171253d3bc5d619b5eb64e2586297d870260beb549a4846`
 6. Header sent:
    `X-Admin-Auth: 00112233445566778899aabbccddeeff:31790e496a6ad89f2171253d3bc5d619b5eb64e2586297d870260beb549a4846`
+
+#### Worked Example (`POST /api/hmi` with `X-Body-Sha256` and `X-Admin-Auth`)
+Suppose `adminPassword = "admin"`, `GET /api/nonce` returned `{"nonce":"00112233445566778899aabbccddeeff"}`, and the client sends `POST /api/hmi` with the `28`-byte body `<html><body>OK</body></html>`:
+1. `nonce_bytes_16` = `00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff`
+2. `key = SHA-256("admin" || nonce_bytes_16)` = `4dd02ca6ffe8c7686e6ebd208f3a054f354ab7818a8ffbed71313309a33c622a`
+3. `SHA-256(body)` = `bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9af`
+4. `msg` = `"POST /api/hmi\n"` (`14` bytes) `||` `SHA-256(body)` (`32` bytes) = `46` bytes total
+5. `mac = HMAC-SHA256(key, msg)` = `efc0014c238021737355327b0b0d403c1f345c9f3ff05d0461475daa1d087e98`
+6. Headers sent:
+   `X-Body-Sha256: bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9af`
+   `X-Admin-Auth: 00112233445566778899aabbccddeeff:efc0014c238021737355327b0b0d403c1f345c9f3ff05d0461475daa1d087e98`

@@ -121,11 +121,69 @@ static void test_admin_auth_header_and_mac_vector(void)
     CHECK(!HTTP_AuthVerifyMac("admin", nonce, "POST", "/api/hmi", bodySha, emptyMac));
 }
 
+static void test_body_sha256_parsing_and_hmi_vector(void)
+{
+    /* Worked example from MARAPROT.md section 6:
+     * adminPassword = "admin", nonce = 00112233445566778899aabbccddeeff,
+     * POST /api/hmi with 28-byte body "<html><body>OK</body></html>". */
+    const char *declHex = "bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9af";
+    const char *declUpper = "BEA0666961750F0C09826FAFFDE68E9047DF07663C6E844FD32B8C8ACE1ED9AF \t";
+    const char *authHdr = "00112233445566778899aabbccddeeff:"
+                          "efc0014c238021737355327b0b0d403c1f345c9f3ff05d0461475daa1d087e98";
+
+    uint8_t declaredSha[32], declaredUpperSha[32];
+    CHECK(HTTP_AuthParseBodySha256(declHex, declaredSha));
+    CHECK(HTTP_AuthParseBodySha256(declUpper, declaredUpperSha));
+    CHECK(HTTP_AuthBodySha256Equal(declaredSha, declaredUpperSha));
+
+    /* Wrong length and non-hex rejected. */
+    CHECK(!HTTP_AuthParseBodySha256(NULL, declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("", declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9a", declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9af0", declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("gea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9af", declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("bea0666961750f0c09826faffde68e9047df07663c6e844fd32b8c8ace1ed9ag", declaredUpperSha));
+    CHECK(!HTTP_AuthParseBodySha256("bea0666961750f0c09826faffde68e90-7df07663c6e844fd32b8c8ace1ed9af", declaredUpperSha));
+
+    /* Verify MAC against declared hash (before streaming body). */
+    uint8_t nonce[16], mac[32];
+    CHECK(HTTP_AuthParseHeader(authHdr, nonce, mac));
+    CHECK(HTTP_AuthVerifyMac("admin", nonce, "POST", "/api/hmi", declaredSha, mac));
+    CHECK(!HTTP_AuthVerifyMac("wrong", nonce, "POST", "/api/hmi", declaredSha, mac));
+    CHECK(!HTTP_AuthVerifyMac("admin", nonce, "POST", "/api/mara", declaredSha, mac));
+
+    uint8_t badDecl[32];
+    memcpy(badDecl, declaredSha, sizeof(badDecl));
+    badDecl[0] ^= 0x01U;
+    CHECK(!HTTP_AuthVerifyMac("admin", nonce, "POST", "/api/hmi", badDecl, mac));
+
+    /* Streamed body hash matches declared hash; tampered body triggers mismatch. */
+    const char bodyStr[] = "<html><body>OK</body></html>";
+    const size_t bodyLen = sizeof(bodyStr) - 1U;
+    MaraSha256_t sha;
+    uint8_t actualSha[32];
+    MaraSha256_Init(&sha);
+    MaraSha256_Update(&sha, (const uint8_t *)bodyStr, 12U);
+    MaraSha256_Update(&sha, (const uint8_t *)&bodyStr[12], bodyLen - 12U);
+    MaraSha256_Final(&sha, actualSha);
+    CHECK(HTTP_AuthBodySha256Equal(declaredSha, actualSha));
+
+    uint8_t tamperedBody[28];
+    memcpy(tamperedBody, bodyStr, bodyLen);
+    tamperedBody[12] = 'N';
+    uint8_t tamperedSha[32];
+    MaraSha256_Two(tamperedBody, bodyLen, NULL, 0U, tamperedSha);
+    CHECK(!HTTP_AuthBodySha256Equal(declaredSha, tamperedSha));
+    CHECK(!HTTP_AuthBodySha256Equal(NULL, actualSha));
+    CHECK(!HTTP_AuthBodySha256Equal(declaredSha, NULL));
+}
+
 int main(void)
 {
     RUN(test_opcode_whitelist);
     RUN(test_operator_pin_check);
     RUN(test_nonce_table_single_use_ttl_and_eviction);
     RUN(test_admin_auth_header_and_mac_vector);
+    RUN(test_body_sha256_parsing_and_hmi_vector);
     return TEST_EXIT();
 }

@@ -154,6 +154,37 @@ bool HTTP_AuthParseHeader(const char *p_headerVal,
            decode_hex(&p_headerVal[nonceHexLen + 1U], HTTP_AUTH_MAC_BYTES, outMac);
 }
 
+bool HTTP_AuthParseBodySha256(const char *p_headerVal,
+                              uint8_t outSha256[MARA_SHA256_BYTES])
+{
+    if (p_headerVal == NULL || outSha256 == NULL) {
+        return false;
+    }
+    const size_t shaHexLen = MARA_SHA256_BYTES * 2U;
+    size_t len = strlen(p_headerVal);
+    while (len > 0U && (p_headerVal[len - 1U] == ' ' || p_headerVal[len - 1U] == '\t')) {
+        len--;
+    }
+    if (len != shaHexLen) {
+        return false;
+    }
+    uint8_t tmp[MARA_SHA256_BYTES];
+    if (!decode_hex(p_headerVal, MARA_SHA256_BYTES, tmp)) {
+        return false;
+    }
+    memcpy(outSha256, tmp, MARA_SHA256_BYTES);
+    return true;
+}
+
+bool HTTP_AuthBodySha256Equal(const uint8_t declaredSha256[MARA_SHA256_BYTES],
+                              const uint8_t actualSha256[MARA_SHA256_BYTES])
+{
+    if (declaredSha256 == NULL || actualSha256 == NULL) {
+        return false;
+    }
+    return MaraCrypto_Equal(declaredSha256, actualSha256, MARA_SHA256_BYTES);
+}
+
 void HTTP_AuthComputeMac(const char *p_adminPw,
                          const uint8_t nonce[HTTP_AUTH_NONCE_BYTES],
                          const char *p_method,

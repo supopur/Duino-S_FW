@@ -57,6 +57,14 @@ bool HTTP_AuthParseHeader(const char *p_headerVal,
                           uint8_t outNonce[HTTP_AUTH_NONCE_BYTES],
                           uint8_t outMac[HTTP_AUTH_MAC_BYTES]);
 
+// Parse X-Body-Sha256 header value "<64 hex>".
+bool HTTP_AuthParseBodySha256(const char *p_headerVal,
+                              uint8_t outSha256[MARA_SHA256_BYTES]);
+
+// Compare a declared X-Body-Sha256 digest against a computed body SHA-256 in constant time.
+bool HTTP_AuthBodySha256Equal(const uint8_t declaredSha256[MARA_SHA256_BYTES],
+                              const uint8_t actualSha256[MARA_SHA256_BYTES]);
+
 // Compute HMAC-SHA256(SHA-256(adminPw || nonce), METHOD || " " || PATH || "\n" || bodySha256).
 void HTTP_AuthComputeMac(const char *p_adminPw,
                          const uint8_t nonce[HTTP_AUTH_NONCE_BYTES],
