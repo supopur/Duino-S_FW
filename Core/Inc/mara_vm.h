@@ -45,7 +45,9 @@ typedef enum {
     VM_ERR_TOO_LARGE,
     VM_ERR_FAULT_OPCODE,
     VM_ERR_FAULT_FUEL,
-    VM_ERR_FAULT_BOUNDS
+    VM_ERR_FAULT_BOUNDS,
+    VM_ERR_WATCHDOG,        /* lastFaultCode after a watchdog reset: program loaded but not started */
+    VM_ERR_ESTOP_ACTIVE     /* VM_SetState: RUNNING refused while the E-stop is latched */
 } VmStatus_t;
 
 typedef enum {
@@ -267,6 +269,7 @@ typedef struct {
     uint8_t        estopActive;
     uint16_t       estopMask;
     uint32_t       scanCount;
+    uint32_t       threadSteps[VM_THREAD_COUNT];   /* per-thread steps since load/reset (saturating) */
     uint32_t       threadActual_us[VM_THREAD_COUNT];
     uint32_t       imageSizeBytes;
     VmImageHeader_t header;
@@ -296,7 +299,8 @@ VmStatus_t VM_LoadImage(VmInstance_t *p_vm, const uint8_t *p_image, uint32_t len
 // Reset all slot tables to initial constants and clear stateful blocks.
 VmStatus_t VM_Reset(VmInstance_t *p_vm);
 
-// Transition VM run state (STOPPED, RUNNING, PAUSED).
+// Transition VM run state (STOPPED, RUNNING, PAUSED). RUNNING is refused from FAULT
+// (STOP or CLEAR_FAULT first) and while the E-stop is latched.
 VmStatus_t VM_SetState(VmInstance_t *p_vm, VmRunState_t newState);
 
 // Query current VM run state.

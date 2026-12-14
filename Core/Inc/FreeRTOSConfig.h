@@ -151,7 +151,10 @@ See http://www.FreeRTOS.org/RTOS-Cortex-M3-M4.html. */
 /* Normal assert() semantics without relying on the provision of an assert.h
 header file. */
 /* USER CODE BEGIN 1 */
-#define configASSERT( x ) if ((x) == 0) {taskDISABLE_INTERRUPTS(); for( ;; );}
+#if defined(__ICCARM__) || defined(__CC_ARM) || defined(__GNUC__)
+void PLC_HAL_EmergencyOutputsOff(void);
+#endif
+#define configASSERT( x ) if ((x) == 0) {taskDISABLE_INTERRUPTS(); PLC_HAL_EmergencyOutputsOff(); for( ;; );}
 /* USER CODE END 1 */
 
 /* Definitions that map the FreeRTOS port interrupt handlers to their CMSIS
@@ -165,6 +168,10 @@ standard names. */
 
 /* USER CODE BEGIN Defines */
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
+/* Stack overflow (pattern check at each switch) and heap exhaustion end in hooks that put the
+ * outputs safe and spin until the IWDG resets (freertos.c). */
+#define configCHECK_FOR_STACK_OVERFLOW           2
+#define configUSE_MALLOC_FAILED_HOOK             1
 /* USER CODE END Defines */
 
 #endif /* FREERTOS_CONFIG_H */

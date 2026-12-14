@@ -2793,6 +2793,9 @@ static void enter_rom_dfu(void)
     NVIC_SystemReset();
 }
 
+/* Set in main() from RCC_CSR before the reset flags are cleared. */
+extern volatile uint8_t plc_boot_iwdg_reset;
+
 static void load_saved_program_from_eeprom(void)
 {
     if (!g_plc_hal_eepromReady) {
@@ -2814,8 +2817,14 @@ static void load_saved_program_from_eeprom(void)
                        g_plc_hal_vm.imageBuf,
                        hdr.imageSizeBytes) == BL24C256A_OK) {
         if (VM_LoadImage(&g_plc_hal_vm, g_plc_hal_vm.imageBuf, hdr.imageSizeBytes) == VM_OK) {
-            VM_SetState(&g_plc_hal_vm,
-                        (g_plc_hal_unitConfig.bootMode != 0U) ? VM_STATE_STOPPED : VM_STATE_RUNNING);
+            if (plc_boot_iwdg_reset != 0U) {
+                /* The watchdog fired (a hung task or a scan that starved the others): stay
+                 * STOPPED so the IDE can connect instead of looping through resets. */
+                g_plc_hal_vm.lastFaultCode = VM_ERR_WATCHDOG;
+            } else {
+                VM_SetState(&g_plc_hal_vm,
+                            (g_plc_hal_unitConfig.bootMode != 0U) ? VM_STATE_STOPPED : VM_STATE_RUNNING);
+            }
         }
     }
 }
@@ -3571,6 +3580,9 @@ static void tcp_apply_session_reset(void)
     }
 }
 
+/* DIO pins that are an active-low stepper EN: safe means high, not low (see force_safe_outputs). */
+static uint32_t g_plc_hal_enHoldMask = 0U;
+
 void PLC_HAL_PollProtocol(void)
 {
     poll_comm_mode_switch();
@@ -3630,14 +3642,19 @@ void PLC_HAL_PollProtocol(void)
 
     bool currUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
 
-    // If an upload just committed successfully, persist the EEPROM header
-    if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage && g_plc_hal_eepromReady) {
-        stop_all_pwm_outputs();
-        stop_all_motion_axes();
+    // If an upload just committed successfully, release the old program's pins
+    if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage) {
+        /* Drive the old outputs low (and stop motion) while their modes are still known:
+         * a pin the new program does not use would otherwise keep its level for ever. */
+        force_safe_outputs();
         memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
         g_plc_hal_dsPinMask = 0U;
+        g_plc_hal_enHoldMask = 0U;
         g_plc_hal_safeOutputsApplied = false;
         reset_shield_peripherals();
+    }
+    // ...and persist the EEPROM header
+    if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage && g_plc_hal_eepromReady) {
         PlcEepromHeader_t hdr = {
             .magic          = PLC_HAL_EEPROM_MAGIC,
             .imageSizeBytes = g_plc_hal_vm.imageSizeBytes,
@@ -3679,12 +3696,21 @@ static void update_status_indicator_leds(void)
 
 static void force_safe_outputs(void)
 {
+    /* EN pins of active-low step/dir drivers: stop_all_motion_axes drives them high (off);
+     * remember them so the loop below does not write 0, which would enable the driver. */
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        const PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
+        if (ax->configured != 0U && ax->kind == 1U && (ax->subMode & 0x01U) != 0U &&
+            ax->pins[2] < PLC_DIO_MAX_INDEX) {
+            g_plc_hal_enHoldMask |= (1UL << ax->pins[2]);
+        }
+    }
     stop_all_pwm_outputs();
     stop_all_motion_axes();
     uint8_t fltPin = g_plc_hal_unitConfig.faultOutputPin;
     uint8_t estPin = g_plc_hal_unitConfig.estopOutputPin;
     for (uint16_t ch = 0U; ch < PLC_DIO_MAX_INDEX; ch++) {
-        if (ch == fltPin || ch == estPin) {
+        if (ch == fltPin || ch == estPin || (g_plc_hal_enHoldMask & (1UL << ch)) != 0U) {
             continue;
         }
         if (g_plc_hal_dioMode[ch] == DIO_MODE_OUTPUT ||
@@ -3698,18 +3724,74 @@ static void force_safe_outputs(void)
     hal_ao_write(1U, 0);
 }
 
+void PLC_HAL_EmergencyOutputsOff(void)
+{
+    /* Fault path (HardFault, Error_Handler, configASSERT, RTOS hooks): registers only, no
+     * HAL or RTOS calls, so it works with a broken stack or scheduler. The IWDG resets later. */
+    __disable_irq();
+    TIM5->DIER = 0U;   /* stepper ISR */
+    TIM5->CR1  = 0U;
+    TIM1->CCR3 = 0U; TIM1->CCR4 = 0U;
+    TIM3->CCR1 = 0U; TIM3->CCR2 = 0U; TIM3->CCR3 = 0U; TIM3->CCR4 = 0U;
+    TIM4->CCR1 = 0U; TIM4->CCR2 = 0U; TIM4->CCR3 = 0U; TIM4->CCR4 = 0U;
+    TIM8->CCR1 = 0U; TIM8->CCR2 = 0U; TIM8->CCR3 = 0U; TIM8->CCR4 = 0U;
+    DAC->DHR12R1 = 0U;
+    DAC->DHR12R2 = 0U;
+    for (uint32_t ch = 0U; ch < PLC_DIO_MAX_INDEX; ch++) {
+        GPIO_TypeDef *p_port = kDioMap[ch].p_port;
+        if (p_port == NULL) {
+            continue;
+        }
+        uint32_t pin   = kDioMap[ch].pin;
+        uint32_t shift = 2U * (uint32_t)__builtin_ctz(pin);
+        uint32_t mode  = (p_port->MODER >> shift) & 0x3U;
+        if ((g_plc_hal_enHoldMask & (1UL << ch)) != 0U) {
+            p_port->BSRR = pin;   /* active-low driver enable: high = off */
+        } else if (mode == 0x1U || mode == 0x2U) {
+            /* output or timer PWM (alternate function): make it a GPIO output, low */
+            p_port->BSRR  = pin << 16U;
+            p_port->MODER = (p_port->MODER & ~(0x3UL << shift)) | (0x1UL << shift);
+        }
+    }
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        const PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
+        if (ax->configured != 0U && ax->kind == 1U && (ax->subMode & 0x01U) != 0U &&
+            ax->pins[2] < PLC_DIO_MAX_INDEX && kDioMap[ax->pins[2]].p_port != NULL) {
+            kDioMap[ax->pins[2]].p_port->BSRR = kDioMap[ax->pins[2]].pin;
+        }
+    }
+}
+
 void PLC_HAL_StepVmTick(uint32_t tick5msCount)
 {
-    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
-    if (!g_plc_hal_ready || uploadActive || g_plc_hal_flashBusy) {
+    if (!g_plc_hal_ready || g_plc_hal_flashBusy) {
         return;
     }
 
     VmRunState_t st = VM_GetState(&g_plc_hal_vm);
+    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
+    if (uploadActive) {
+        /* The VM is stopped for an upload that may be abandoned: hold every output off
+         * whatever safeOutputsOnStop says, and keep the status LEDs current. */
+        force_safe_outputs();
+        g_plc_hal_safeOutputsApplied = true;
+        update_status_indicator_leds();
+        return;
+    }
     if (st != VM_STATE_RUNNING && st != VM_STATE_ESTOP) {
-        if (g_plc_hal_unitConfig.safeOutputsOnStop != 0U && !g_plc_hal_safeOutputsApplied) {
-            force_safe_outputs();
-            g_plc_hal_safeOutputsApplied = true;
+        /* Track E-stop inputs while stopped too, so START sees a current estopActive. */
+        VM_CheckEStop(&g_plc_hal_vm);
+        if (!g_plc_hal_safeOutputsApplied) {
+            if (g_plc_hal_unitConfig.safeOutputsOnStop != 0U) {
+                force_safe_outputs();
+                g_plc_hal_safeOutputsApplied = true;
+            } else if (st == VM_STATE_FAULT) {
+                /* A faulted program cannot steer motion or PWM: stop them even when the
+                 * user keeps plain outputs on stop. */
+                stop_all_pwm_outputs();
+                stop_all_motion_axes();
+                g_plc_hal_safeOutputsApplied = true;
+            }
         }
         update_status_indicator_leds();
         return;

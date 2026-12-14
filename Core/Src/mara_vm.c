@@ -54,6 +54,65 @@ static uint64_t read_u64_le(const uint8_t *p_buf)
     return (uint64_t)read_u32_le(p_buf) | ((uint64_t)read_u32_le(&p_buf[4]) << 32U);
 }
 
+/* Float to integer with one policy on every target: NaN gives 0, out-of-range values
+ * saturate. A plain cast is undefined there, and the M4 (VCVT saturates, __aeabi_f2lz
+ * does not) and the IDE simulator on x86 would disagree. */
+static int64_t vm_f2l(float f)
+{
+    if (f != f)                         { return 0; }
+    if (f >= 9223372036854775808.0f)    { return INT64_MAX; }
+    if (f < -9223372036854775808.0f)    { return INT64_MIN; }
+    return (int64_t)f;
+}
+
+static int32_t vm_f2i(float f)
+{
+    if (f != f)                 { return 0; }
+    if (f >= 2147483648.0f)     { return INT32_MAX; }
+    if (f < -2147483648.0f)     { return INT32_MIN; }
+    return (int32_t)f;
+}
+
+/* Protocol-side copies of 8-byte LONG slots run in a task the VM task can preempt between
+ * the two words; mask interrupts for the copy so neither side sees half a value. */
+#if defined(__GNUC__) && (defined(__ARM_ARCH_7EM__) || defined(__ARM_ARCH_7M__))
+static inline uint32_t vm_irq_save(void)
+{
+    uint32_t primask;
+    __asm volatile ("mrs %0, primask\n\tcpsid i" : "=r"(primask) : : "memory");
+    return primask;
+}
+
+static inline void vm_irq_restore(uint32_t primask)
+{
+    __asm volatile ("msr primask, %0" : : "r"(primask) : "memory");
+}
+#else
+static inline uint32_t vm_irq_save(void) { return 0U; }
+static inline void vm_irq_restore(uint32_t primask) { (void)primask; }
+#endif
+
+/* Edge counters keep an integer in accFloat's 4 bytes: a float count stops at 2^24. */
+static uint32_t st_get_count(const VmStateSlot_t *p_st)
+{
+    uint32_t c;
+    memcpy(&c, &p_st->accFloat, sizeof(c));
+    return c;
+}
+
+static void st_set_count(VmStateSlot_t *p_st, uint32_t c)
+{
+    memcpy(&p_st->accFloat, &c, sizeof(c));
+}
+
+static VmStatus_t vm_fault(VmInstance_t *p_vm, VmStatus_t code, uint32_t pc)
+{
+    p_vm->lastFaultCode = code;
+    p_vm->lastFaultPc   = (uint16_t)pc;
+    p_vm->runState      = VM_STATE_FAULT;
+    return code;
+}
+
 static void parse_header(const uint8_t *p_buf, VmImageHeader_t *p_hdr)
 {
     p_hdr->magic           = read_u32_le(&p_buf[0]);
@@ -116,7 +175,7 @@ static VM_NOINLINE int32_t read_int(const VmInstance_t *p_vm, uint16_t slotId)
         case VM_TYPE_BOOL:  return (idx < VM_MAX_BOOL_SLOTS) ? (int32_t)(p_vm->boolRam[idx] != 0U ? 1 : 0) : 0;
         case VM_TYPE_INT:   return (idx < VM_MAX_INT_SLOTS) ? p_vm->intRam[idx] : 0;
         case VM_TYPE_LONG:  return (idx < VM_MAX_LONG_SLOTS) ? (int32_t)p_vm->longRam[idx] : 0;
-        case VM_TYPE_FLOAT: return (idx < VM_MAX_FLOAT_SLOTS) ? (int32_t)p_vm->floatRam[idx] : 0;
+        case VM_TYPE_FLOAT: return (idx < VM_MAX_FLOAT_SLOTS) ? vm_f2i(p_vm->floatRam[idx]) : 0;
         default:            return 0;
     }
 }
@@ -129,7 +188,7 @@ static VM_NOINLINE int64_t read_long(const VmInstance_t *p_vm, uint16_t slotId)
         case VM_TYPE_BOOL:  return (idx < VM_MAX_BOOL_SLOTS) ? (int64_t)(p_vm->boolRam[idx] != 0U ? 1 : 0) : 0;
         case VM_TYPE_INT:   return (idx < VM_MAX_INT_SLOTS) ? (int64_t)p_vm->intRam[idx] : 0;
         case VM_TYPE_LONG:  return (idx < VM_MAX_LONG_SLOTS) ? p_vm->longRam[idx] : 0;
-        case VM_TYPE_FLOAT: return (idx < VM_MAX_FLOAT_SLOTS) ? (int64_t)p_vm->floatRam[idx] : 0;
+        case VM_TYPE_FLOAT: return (idx < VM_MAX_FLOAT_SLOTS) ? vm_f2l(p_vm->floatRam[idx]) : 0;
         default:            return 0;
     }
 }
@@ -273,8 +332,8 @@ static VM_NOINLINE void write_float(VmInstance_t *p_vm, uint16_t slotId, float v
     uint8_t  type = (uint8_t)(slotId >> VM_SLOT_TYPE_SHIFT);
     switch (type) {
         case VM_TYPE_BOOL:  if (idx < VM_MAX_BOOL_SLOTS) { p_vm->boolRam[idx] = (val != 0.0f) ? 1U : 0U; } break;
-        case VM_TYPE_INT:   if (idx < VM_MAX_INT_SLOTS) { p_vm->intRam[idx] = (int32_t)val; } break;
-        case VM_TYPE_LONG:  if (idx < VM_MAX_LONG_SLOTS) { p_vm->longRam[idx] = (int64_t)val; } break;
+        case VM_TYPE_INT:   if (idx < VM_MAX_INT_SLOTS) { p_vm->intRam[idx] = vm_f2i(val); } break;
+        case VM_TYPE_LONG:  if (idx < VM_MAX_LONG_SLOTS) { p_vm->longRam[idx] = vm_f2l(val); } break;
         case VM_TYPE_FLOAT: if (idx < VM_MAX_FLOAT_SLOTS) { p_vm->floatRam[idx] = val; } break;
         default:            break;
     }
@@ -406,11 +465,12 @@ static void apply_init_table(VmInstance_t *p_vm)
 {
     uint32_t offset = p_vm->header.initTableOffset;
     uint32_t count  = p_vm->header.initTableCount;
+    /* Written so no sum can wrap: an offset near 2^32 used to pass and read before imageBuf. */
+    if (offset > p_vm->imageSizeBytes || count > ((p_vm->imageSizeBytes - offset) / VM_INIT_ENTRY_BYTES)) {
+        return;
+    }
     for (uint32_t i = 0U; i < count; i++) {
         uint32_t entryOff = offset + (i * VM_INIT_ENTRY_BYTES);
-        if ((entryOff + VM_INIT_ENTRY_BYTES) > p_vm->imageSizeBytes) {
-            break;
-        }
         uint16_t slotId = read_u16_le(&p_vm->imageBuf[entryOff]);
         uint64_t rawVal = read_u64_le(&p_vm->imageBuf[entryOff + 4U]);
         uint8_t  rawBytes[VM_MAX_SLOT_BYTES];
@@ -436,6 +496,9 @@ static void step_pid(VmInstance_t *p_vm, uint16_t dstSlot, uint16_t pvSlot, uint
 
     float dt_s  = (dt_us > 0U) ? ((float)dt_us / 1000000.0f) : 0.01f;
     float error = read_float(p_vm, spSlot) - read_float(p_vm, pvSlot);
+    if (!isfinite(error)) {
+        return;   /* hold the last output: a NaN in the integral would stick until RST */
+    }
     float kp    = read_float(p_vm, kpSlot);
     float ki    = read_float(p_vm, kiSlot);
     float kd    = read_float(p_vm, kdSlot);
@@ -652,6 +715,32 @@ VmStatus_t VM_LoadImage(VmInstance_t *p_vm, const uint8_t *p_image, uint32_t len
         return VM_ERR_BAD_CRC;
     }
 
+    /* Structure checks. The IDE never emits images that fail them; a corrupt or crafted one
+     * could, and the CRC is no authentication. No sum below can wrap. */
+    uint32_t initEnd = hdr.initTableOffset;
+    if (hdr.initTableCount != 0U) {
+        if (hdr.initTableOffset < VM_HEADER_SIZE_BYTES || hdr.initTableOffset > lenBytes ||
+            hdr.initTableCount > ((lenBytes - hdr.initTableOffset) / VM_INIT_ENTRY_BYTES)) {
+            return VM_ERR_FAULT_BOUNDS;
+        }
+        initEnd = hdr.initTableOffset + (hdr.initTableCount * VM_INIT_ENTRY_BYTES);
+    }
+    for (uint32_t i = 0U; i < VM_THREAD_COUNT; i++) {
+        uint32_t off = hdr.threadOffset[i];
+        if (off == 0U) {
+            continue;   /* thread not present */
+        }
+        if (off < VM_HEADER_SIZE_BYTES || off >= lenBytes || (lenBytes - off) < 8U ||
+            (off >= hdr.initTableOffset && off < initEnd)) {
+            return VM_ERR_FAULT_BOUNDS;
+        }
+    }
+    if (hdr.numBoolSlots > VM_MAX_BOOL_SLOTS || hdr.numIntSlots > VM_MAX_INT_SLOTS ||
+        hdr.numLongSlots > VM_MAX_LONG_SLOTS || hdr.numFloatSlots > VM_MAX_FLOAT_SLOTS ||
+        hdr.numStateSlots > VM_MAX_STATE_SLOTS || hdr.numArrays > VM_MAX_ARRAYS) {
+        return VM_ERR_FAULT_BOUNDS;
+    }
+
     p_vm->runState = VM_STATE_STOPPED;
     if (p_image != p_vm->imageBuf) {
         memcpy(p_vm->imageBuf, p_image, lenBytes);
@@ -679,6 +768,7 @@ VmStatus_t VM_Reset(VmInstance_t *p_vm)
     memset(p_vm->movAvgCount, 0, sizeof(p_vm->movAvgCount));
     memset(p_vm->arrayRam, 0, sizeof(p_vm->arrayRam));
     memset(p_vm->pidRam, 0, sizeof(p_vm->pidRam));
+    memset(p_vm->threadSteps, 0, sizeof(p_vm->threadSteps));
     p_vm->rngState      = 0x12345678U;
     p_vm->lastFaultCode = VM_OK;
     p_vm->lastFaultPc   = 0U;
@@ -697,6 +787,20 @@ VmStatus_t VM_SetState(VmInstance_t *p_vm, VmRunState_t newState)
     }
     if (newState == VM_STATE_RUNNING && !p_vm->hasValidImage) {
         return VM_ERR_FAULT_BOUNDS;
+    }
+    /* A fault aborts a scan midway, so resuming would run on half-updated state: FAULT is
+     * left through STOPPED (STOP resets the program, CLEAR_FAULT keeps its values). */
+    if (p_vm->runState == VM_STATE_FAULT &&
+        (newState == VM_STATE_RUNNING || newState == VM_STATE_PAUSED)) {
+        return VM_ERR_PARAM;
+    }
+    /* START must not override a latched E-stop: ESTOP_RESET or the program's reset clears it. */
+    if (newState == VM_STATE_RUNNING && p_vm->estopActive != 0U) {
+        return VM_ERR_ESTOP_ACTIVE;
+    }
+    if (newState == VM_STATE_RUNNING && p_vm->runState == VM_STATE_STOPPED) {
+        p_vm->lastFaultCode = VM_OK;   /* START acknowledges a fault left while stopped (watchdog reset) */
+        p_vm->lastFaultPc   = 0U;
     }
     p_vm->runState = newState;
     return VM_OK;
@@ -733,9 +837,12 @@ uint8_t VM_ReadSlotRaw(const VmInstance_t *p_vm, uint16_t slotId, uint8_t *p_out
         case VM_TYPE_INT:
             memcpy(p_outBuf, &p_vm->intRam[idx], sizeof(int32_t));
             return 4U;
-        case VM_TYPE_LONG:
+        case VM_TYPE_LONG: {
+            uint32_t primask = vm_irq_save();
             memcpy(p_outBuf, &p_vm->longRam[idx], sizeof(int64_t));
+            vm_irq_restore(primask);
             return 8U;
+        }
         case VM_TYPE_FLOAT:
             memcpy(p_outBuf, &p_vm->floatRam[idx], sizeof(float));
             return 4U;
@@ -758,9 +865,12 @@ uint8_t VM_WriteSlotRaw(VmInstance_t *p_vm, uint16_t slotId, const uint8_t *p_in
         case VM_TYPE_INT:
             memcpy(&p_vm->intRam[idx], p_inBuf, sizeof(int32_t));
             return 4U;
-        case VM_TYPE_LONG:
+        case VM_TYPE_LONG: {
+            uint32_t primask = vm_irq_save();
             memcpy(&p_vm->longRam[idx], p_inBuf, sizeof(int64_t));
+            vm_irq_restore(primask);
             return 8U;
+        }
         case VM_TYPE_FLOAT:
             memcpy(&p_vm->floatRam[idx], p_inBuf, sizeof(float));
             return 4U;
@@ -875,6 +985,13 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
         return VM_OK;
     }
 
+    /* FirstScan is per thread: true on this thread's first step after a load or reset. */
+    bool firstScan = (p_vm->threadSteps[threadId] == 0U);
+    if (p_vm->threadSteps[threadId] != UINT32_MAX) {
+        p_vm->threadSteps[threadId]++;
+    }
+    uint32_t prevPc = pc;
+
     uint32_t start_us = (p_vm->hal.time_micros != NULL) ? p_vm->hal.time_micros() : 0U;
     uint32_t fuel     = VM_MAX_LOOP_FUEL;
     uint32_t dt_ms    = dt_us / 1000U;
@@ -882,9 +999,13 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
         dt_ms = 1U;
     }
 
-    /* pc < size first: a jump before the image start wraps pc to ~4e9, and "pc + 8 <= size"
-     * would then overflow and pass, executing memory outside imageBuf. */
-    while (pc < p_vm->imageSizeBytes && (p_vm->imageSizeBytes - pc) >= 8U) {
+    for (;;) {
+        /* pc < size first: a jump before the image start wraps pc to ~4e9, and "pc + 8 <= size"
+         * would then overflow and pass. Every thread ends in HALT, so leaving the image or a
+         * truncated instruction means a corrupt image: fault instead of ending as success. */
+        if (pc >= p_vm->imageSizeBytes || (p_vm->imageSizeBytes - pc) < 8U) {
+            return vm_fault(p_vm, VM_ERR_FAULT_BOUNDS, prevPc);
+        }
         uint8_t  opcode = p_vm->imageBuf[pc];
         uint8_t  flags  = p_vm->imageBuf[pc + 1U];
         uint16_t enSlot = read_u16_le(&p_vm->imageBuf[pc + 2U]);
@@ -902,7 +1023,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
         // Fixed word counts per instruction format (variable-length cases override nextPc)
         uint32_t nextPc = pc + ((opcode < sizeof(kVmOpLen)) ? kVmOpLen[opcode] : 8U);
         if (nextPc > p_vm->imageSizeBytes) {
-            break;
+            return vm_fault(p_vm, VM_ERR_FAULT_BOUNDS, pc);
         }
         bool     enabled = (enSlot == VM_SLOT_ALWAYS_ENABLED) || (read_bool(p_vm, enSlot) != 0U);
 
@@ -1113,9 +1234,10 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         int64_t a = read_long(p_vm, srcA);
                         int64_t b = read_long(p_vm, srcB);
                         int64_t r = 0;
-                        if (opcode == VM_OP_ADD)      { r = a + b; }
-                        else if (opcode == VM_OP_SUB) { r = a - b; }
-                        else if (opcode == VM_OP_MUL) { r = a * b; }
+                        /* unsigned: overflow wraps instead of being undefined (same C runs in the IDE) */
+                        if (opcode == VM_OP_ADD)      { r = (int64_t)((uint64_t)a + (uint64_t)b); }
+                        else if (opcode == VM_OP_SUB) { r = (int64_t)((uint64_t)a - (uint64_t)b); }
+                        else if (opcode == VM_OP_MUL) { r = (int64_t)((uint64_t)a * (uint64_t)b); }
                         else if (opcode == VM_OP_MIN) { r = (a < b) ? a : b; }
                         else                          { r = (a > b) ? a : b; }
                         write_long(p_vm, dst, r);
@@ -1123,9 +1245,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         int32_t a = read_int(p_vm, srcA);
                         int32_t b = read_int(p_vm, srcB);
                         int32_t r = 0;
-                        if (opcode == VM_OP_ADD)      { r = a + b; }
-                        else if (opcode == VM_OP_SUB) { r = a - b; }
-                        else if (opcode == VM_OP_MUL) { r = a * b; }
+                        if (opcode == VM_OP_ADD)      { r = (int32_t)((uint32_t)a + (uint32_t)b); }
+                        else if (opcode == VM_OP_SUB) { r = (int32_t)((uint32_t)a - (uint32_t)b); }
+                        else if (opcode == VM_OP_MUL) { r = (int32_t)((uint32_t)a * (uint32_t)b); }
                         else if (opcode == VM_OP_MIN) { r = (a < b) ? a : b; }
                         else                          { r = (a > b) ? a : b; }
                         write_int(p_vm, dst, r);
@@ -1156,7 +1278,13 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                             if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, 1U); }
                         } else {
                             int64_t a = read_long(p_vm, srcA);
-                            write_long(p_vm, dst, (opcode == VM_OP_DIV) ? (a / b) : (a % b));
+                            int64_t r;
+                            if (b == -1) {   /* INT64_MIN / -1 traps on x86 (IDE simulator) */
+                                r = (opcode == VM_OP_DIV) ? (int64_t)(0ULL - (uint64_t)a) : 0;
+                            } else {
+                                r = (opcode == VM_OP_DIV) ? (a / b) : (a % b);
+                            }
+                            write_long(p_vm, dst, r);
                             if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, 0U); }
                         }
                     } else {
@@ -1166,7 +1294,13 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                             if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, 1U); }
                         } else {
                             int32_t a = read_int(p_vm, srcA);
-                            write_int(p_vm, dst, (opcode == VM_OP_DIV) ? (a / b) : (a % b));
+                            int32_t r;
+                            if (b == -1) {
+                                r = (opcode == VM_OP_DIV) ? (int32_t)(0U - (uint32_t)a) : 0;
+                            } else {
+                                r = (opcode == VM_OP_DIV) ? (a / b) : (a % b);
+                            }
+                            write_int(p_vm, dst, r);
                             if (errSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, errSlot, 0U); }
                         }
                     }
@@ -1179,12 +1313,14 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     uint8_t dstType = (uint8_t)(dst >> VM_SLOT_TYPE_SHIFT);
                     uint8_t srcType = (uint8_t)(srcA >> VM_SLOT_TYPE_SHIFT);
                     if (dstType == VM_TYPE_LONG || srcType == VM_TYPE_LONG) {
-                        int64_t v = read_long(p_vm, srcA);
-                        int64_t r = (opcode == VM_OP_ABS) ? ((v < 0) ? -v : v) : -v;
+                        int64_t v   = read_long(p_vm, srcA);
+                        int64_t neg = (int64_t)(0ULL - (uint64_t)v);   /* -INT64_MIN wraps */
+                        int64_t r   = (opcode == VM_OP_ABS) ? ((v < 0) ? neg : v) : neg;
                         write_long(p_vm, dst, r);
                     } else if (dstType == VM_TYPE_INT && srcType != VM_TYPE_FLOAT) {
-                        int32_t v = read_int(p_vm, srcA);
-                        int32_t r = (opcode == VM_OP_ABS) ? ((v < 0) ? -v : v) : -v;
+                        int32_t v   = read_int(p_vm, srcA);
+                        int32_t neg = (int32_t)(0U - (uint32_t)v);
+                        int32_t r   = (opcode == VM_OP_ABS) ? ((v < 0) ? neg : v) : neg;
                         write_int(p_vm, dst, r);
                     } else {
                         float a = read_float(p_vm, srcA);
@@ -1229,7 +1365,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     if ((uint8_t)(dst >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_FLOAT) {
                         write_float(p_vm, dst, r);
                     } else {
-                        write_int(p_vm, dst, (int32_t)r);
+                        write_int(p_vm, dst, vm_f2i(r));
                     }
                 }
                 break;
@@ -1378,9 +1514,12 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                             float unit = (float)rnd / 4294967295.0f;
                             p_st->accFloat = minVal + unit * (maxVal - minVal);
                         } else {
-                            int64_t minI = (int64_t)floorf(minVal);
-                            int64_t maxI = (int64_t)floorf(maxVal);
-                            int64_t rVal = (maxI <= minI) ? minI : (minI + (int64_t)(rnd % (uint32_t)(maxI - minI + 1)));
+                            int64_t  minI = vm_f2l(floorf(minVal));
+                            int64_t  maxI = vm_f2l(floorf(maxVal));
+                            uint64_t span = (uint64_t)maxI - (uint64_t)minI;
+                            /* span >= 2^32 - 1: every rnd is in range (and span + 1 would be % 0) */
+                            uint64_t off  = (span >= 0xFFFFFFFFULL) ? (uint64_t)rnd : (uint64_t)(rnd % (uint32_t)(span + 1U));
+                            int64_t  rVal = (maxI <= minI) ? minI : (int64_t)((uint64_t)minI + off);
                             p_st->accFloat = (float)rVal;
                         }
                         p_st->prevAuxBool = 1U;
@@ -1432,6 +1571,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     VmStateSlot_t *p_st = &p_vm->stateRam[stateIdx];
                     float inVal = read_float(p_vm, srcA);
                     float alpha = read_float(p_vm, alpSlot);
+                    if (!isfinite(inVal) || !isfinite(alpha)) {
+                        break;   /* hold the last output: there is no reset input to clear a NaN */
+                    }
                     if (alpha < 0.0f) { alpha = 0.0f; } else if (alpha > 1.0f) { alpha = 1.0f; }
                     float y;
                     if (p_st->prevBool == 0U) {
@@ -1457,6 +1599,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         p_vm->movAvgSum[maIdx]   = 0.0f;
                         p_vm->movAvgHead[maIdx]  = 0U;
                         p_vm->movAvgCount[maIdx] = 0U;
+                    }
+                    if (!isfinite(inVal)) {
+                        break;   /* hold the last output: a NaN in the sum would never leave it */
                     }
                     uint8_t head  = p_vm->movAvgHead[maIdx];
                     uint8_t count = p_vm->movAvgCount[maIdx];
@@ -1581,7 +1726,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         if (hwEdgeCount > 0U) {
                             triggered = true;
                             if (capMode == 1U) {
-                                p_st->accFloat += (float)hwEdgeCount;
+                                st_set_count(p_st, st_get_count(p_st) + hwEdgeCount);
                                 p_st->latchedBool = 1U;
                             } else {
                                 captured = (capMode == 2U) ? (float)hwGpio : (float)hwLastValUs;
@@ -1603,7 +1748,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         }
                         if (triggered) {
                             if (capMode == 1U) {
-                                p_st->accFloat += 1.0f;
+                                st_set_count(p_st, st_get_count(p_st) + 1U);
                                 p_st->latchedBool = 1U;
                             } else if (p_st->latchedBool == 0U || overwrite != 0U) {
                                 p_st->accFloat = captured;
@@ -1611,7 +1756,11 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                             }
                         }
                     }
-                    write_float(p_vm, dst, p_st->accFloat);
+                    if (capMode == 1U) {
+                        write_long(p_vm, dst, (int64_t)st_get_count(p_st));
+                    } else {
+                        write_float(p_vm, dst, p_st->accFloat);
+                    }
                     if (flgSlot != VM_SLOT_ALWAYS_ENABLED) {
                         write_bool(p_vm, flgSlot, p_st->latchedBool);
                     }
@@ -1938,7 +2087,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     } else if (ldVal != 0U) {
                         cv = read_int(p_vm, lvSlot);
                     } else if (enabled && cuVal != 0U && p_st->prevBool == 0U) {
-                        cv++;
+                        cv = (int32_t)((uint32_t)cv + 1U);   /* wraps at INT32_MAX without UB */
                     }
                     p_st->prevBool = cuVal;
                     p_st->timer_ms = (uint32_t)cv;
@@ -2000,7 +2149,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     } else if (ldSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, ldSlot) != 0U) {
                         cv = read_int(p_vm, lvSlot);
                     } else {
-                        if (cuEdge) { cv++; }
+                        if (cuEdge) { cv = (int32_t)((uint32_t)cv + 1U); }
                         if (cdEdge && cv > 0) { cv--; }
                     }
                     write_int(p_vm, cvSlot, cv);
@@ -2095,7 +2244,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     float upRate = fabsf(read_float(p_vm, upSlot));
                     float dnRate = fabsf(read_float(p_vm, dnSlot));
                     uint8_t rst  = (rstSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rstSlot) != 0U) ? 1U : 0U;
-                    if (rst != 0U || p_st->latchedBool == 0U) {
+                    if (!isfinite(target)) {
+                        /* hold: a NaN state fails every later compare and never ramps out */
+                    } else if (rst != 0U || p_st->latchedBool == 0U) {
                         p_st->accFloat    = target;
                         p_st->latchedBool = 1U;
                     } else if (enabled) {
@@ -2110,12 +2261,15 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         }
                         p_st->accFloat = cur;
                     }
-                    write_float(p_vm, dst, p_st->accFloat);
+                    if (p_st->latchedBool != 0U) {
+                        write_float(p_vm, dst, p_st->accFloat);
+                    }
                 }
                 break;
             }
             case VM_OP_LUT: {
-                if ((pc + 12U) > p_vm->imageSizeBytes) { break; }
+                nextPc = pc + 12U;
+                if (nextPc > p_vm->imageSizeBytes) { break; }
                 uint16_t errSlot = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                 uint16_t count   = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 nextPc = pc + 12U + (uint32_t)count * 8U;
@@ -2176,7 +2330,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     if ((uint8_t)(dst >> VM_SLOT_TYPE_SHIFT) == VM_TYPE_FLOAT) {
                         write_float(p_vm, dst, yOut);
                     } else {
-                        write_int(p_vm, dst, (int32_t)lroundf(yOut));
+                        write_int(p_vm, dst, vm_f2i(roundf(yOut)));
                     }
                     if (errSlot != VM_SLOT_ALWAYS_ENABLED) {
                         write_bool(p_vm, errSlot, err);
@@ -2265,10 +2419,19 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     uint8_t rst = (rstSlot != VM_SLOT_ALWAYS_ENABLED && read_bool(p_vm, rstSlot) != 0U) ? 1U : 0U;
                     if (rst != 0U) {
                         p_st->accFloat = 0.0f;
+                        p_st->auxFloat = 0.0f;
                     } else if (enabled) {
                         float flow = read_float(p_vm, srcA);
                         float div  = (flags == 2U) ? 3600.0f : ((flags == 1U) ? 60.0f : 1.0f);
-                        p_st->accFloat += flow * ((float)dt_ms * 0.001f / div);
+                        float inc  = flow * ((float)dt_ms * 0.001f / div);
+                        /* Kahan sum, auxFloat keeps the low-order part a plain float sum drops
+                         * (10 l/min in T4 used to stop counting at 16384). A NaN is skipped. */
+                        if (isfinite(inc)) {
+                            float y = inc - p_st->auxFloat;
+                            float t = p_st->accFloat + y;
+                            p_st->auxFloat = (t - p_st->accFloat) - y;
+                            p_st->accFloat = t;
+                        }
                     }
                     write_float(p_vm, dst, p_st->accFloat);
                 }
@@ -2280,8 +2443,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 uint16_t stnSlot = read_u16_le(&p_vm->imageBuf[pc + 12U]);
                 uint16_t estSlot = read_u16_le(&p_vm->imageBuf[pc + 14U]);
                 uint16_t upSlot  = read_u16_le(&p_vm->imageBuf[pc + 16U]);
-                write_int(p_vm, dst, (int32_t)p_vm->scanCount);
-                if (srcA != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, srcA, (p_vm->scanCount <= 1U) ? 1U : 0U); }
+                /* 31 bits: wraps to 0 after 2^31 steps (~54 days) instead of going negative */
+                write_int(p_vm, dst, (int32_t)(p_vm->scanCount & 0x7FFFFFFFU));
+                if (srcA != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, srcA, firstScan ? 1U : 0U); }
                 if (tckSlot != VM_SLOT_ALWAYS_ENABLED) { write_int(p_vm, tckSlot, (int32_t)dt_ms); }
                 if (estSlot != VM_SLOT_ALWAYS_ENABLED) { write_bool(p_vm, estSlot, p_vm->estopActive ? 1U : 0U); }
                 uint8_t ethUp = 0U, stnId = 1U;
@@ -2353,6 +2517,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                                 break;
                             case 3U: // ESTOP
                                 p_vm->estopActive = 1U;
+                                p_vm->estopMask  |= 0x8000U;   /* software latch, as the protocol trip */
                                 p_vm->runState    = VM_STATE_ESTOP;
                                 abortScan = true;
                                 break;
@@ -2543,11 +2708,12 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         p_st->timer_ms = 0U;
                     }
                     uint32_t edges = 0U, periodUs = 0U;
-                    uint8_t edgeMode = (uint8_t)(flags & 0x01U);
+                    /* flags bit0 = falling, bit1 = both edges (Hz and Cnt then count every edge) */
+                    uint8_t edgeMode = ((flags & 0x02U) != 0U) ? 2U : (uint8_t)(flags & 0x01U);
                     if (p_vm->hal.int_capture_poll != NULL &&
                         p_vm->hal.int_capture_poll(srcA, 3U /*PERIOD_US*/, edgeMode, minPulseUs,
                                                    &edges, &periodUs, NULL, NULL)) {
-                        p_st->accFloat += (float)edges;
+                        st_set_count(p_st, st_get_count(p_st) + edges);
                         if (edges > 0U && periodUs > 0U) {
                             p_st->auxFloat = 1000000.0f / (float)periodUs;
                             p_st->timer_ms = 0U;
@@ -2562,7 +2728,7 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     float rpm = (ppr > 0U) ? ((hz * 60.0f) / (float)ppr) : 0.0f;
                     write_float(p_vm, dst, rpm);
                     if (hzSlot  != VM_SLOT_ALWAYS_ENABLED) { write_float(p_vm, hzSlot, hz); }
-                    if (cntSlot != VM_SLOT_ALWAYS_ENABLED) { write_long(p_vm, cntSlot, (int64_t)p_st->accFloat); }
+                    if (cntSlot != VM_SLOT_ALWAYS_ENABLED) { write_long(p_vm, cntSlot, (int64_t)st_get_count(p_st)); }
                 }
                 break;
             }
@@ -2574,7 +2740,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     int64_t  rxVal;
                     int32_t  err;
                     if (enabled && vm_comm_read(p_vm, VM_COMM_TMP75, srcA, 0, &rxVal, &err)) {
-                        write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        if (err == 0) {   /* keep the last good value on an error or before the first read */
+                            write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        }
                         write_opt_bool(p_vm, okSlot, err == 0);
                     } else if (!enabled) {
                         write_opt_bool(p_vm, okSlot, false);
@@ -2587,7 +2755,9 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     int64_t  rxVal;
                     int32_t  err;
                     if (enabled && vm_comm_read(p_vm, VM_COMM_DS18B20, srcA, (int64_t)rom64, &rxVal, &err)) {
-                        write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        if (err == 0) {
+                            write_float(p_vm, dst, vm_bits_to_float(rxVal));
+                        }
                         write_opt_bool(p_vm, okSlot, err == 0);
                     } else if (!enabled) {
                         write_opt_bool(p_vm, okSlot, false);
@@ -2703,7 +2873,8 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         }
                     }
                 } else if (flags == VM_COMM_REST_GET || flags == VM_COMM_REST_POST) {
-                    if ((pc + 16U) > p_vm->imageSizeBytes) { break; }
+                    nextPc = pc + 16U;
+                    if (nextPc > p_vm->imageSizeBytes) { break; }
                     uint16_t stsOrValSlot  = read_u16_le(&p_vm->imageBuf[pc + 8U]);
                     uint16_t rdySlot       = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                     uint8_t  urlLen        = p_vm->imageBuf[pc + 12U];
@@ -2728,9 +2899,11 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         int16_t  httpSt = (int16_t)(uint16_t)(((uint64_t)rxVal >> 32U) & 0xFFFFU);
                         uint8_t  rdy    = (uint8_t)(((uint64_t)rxVal >> 48U) & 0x01U);
                         if (!isPost) {
-                            float outVal = 0.0f;
-                            memcpy(&outVal, &fBits, sizeof(outVal));
-                            write_float(p_vm, dst, outVal);
+                            if (err == 0) {   /* keep the last good value while offline or failing */
+                                float outVal = 0.0f;
+                                memcpy(&outVal, &fBits, sizeof(outVal));
+                                write_float(p_vm, dst, outVal);
+                            }
                             if (stsOrValSlot != VM_SLOT_ALWAYS_ENABLED) {
                                 write_int(p_vm, stsOrValSlot, (int32_t)httpSt);
                             }
@@ -2755,12 +2928,14 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                         int16_t  t_x100 = (int16_t)(uint16_t)((uint64_t)rxVal & 0xFFFFULL);
                         uint16_t h_x100 = (uint16_t)(((uint64_t)rxVal >> 16U) & 0xFFFFULL);
                         uint32_t p_pa   = (uint32_t)(((uint64_t)rxVal >> 32U) & 0xFFFFFFFFULL);
-                        write_float(p_vm, dst, (float)t_x100 / 100.0f);
-                        if (humSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_float(p_vm, humSlot, (float)h_x100 / 100.0f);
-                        }
-                        if (prsSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_float(p_vm, prsSlot, (float)p_pa / 100.0f);
+                        if (err == 0) {
+                            write_float(p_vm, dst, (float)t_x100 / 100.0f);
+                            if (humSlot != VM_SLOT_ALWAYS_ENABLED) {
+                                write_float(p_vm, humSlot, (float)h_x100 / 100.0f);
+                            }
+                            if (prsSlot != VM_SLOT_ALWAYS_ENABLED) {
+                                write_float(p_vm, prsSlot, (float)p_pa / 100.0f);
+                            }
                         }
                         write_opt_bool(p_vm, okSlot, err == 0);
                     } else if (!enabled) {
@@ -2776,9 +2951,11 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                     if (enabled && vm_comm_read(p_vm, VM_COMM_SHT40, srcA, 0, &rxVal, &err)) {
                         int16_t  t_x100 = (int16_t)(uint16_t)((uint64_t)rxVal & 0xFFFFULL);
                         uint16_t h_x100 = (uint16_t)(((uint64_t)rxVal >> 16U) & 0xFFFFULL);
-                        write_float(p_vm, dst, (float)t_x100 / 100.0f);
-                        if (humSlot != VM_SLOT_ALWAYS_ENABLED) {
-                            write_float(p_vm, humSlot, (float)h_x100 / 100.0f);
+                        if (err == 0) {
+                            write_float(p_vm, dst, (float)t_x100 / 100.0f);
+                            if (humSlot != VM_SLOT_ALWAYS_ENABLED) {
+                                write_float(p_vm, humSlot, (float)h_x100 / 100.0f);
+                            }
                         }
                         write_opt_bool(p_vm, okSlot, err == 0);
                     } else if (!enabled) {
@@ -2795,7 +2972,8 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
             }
         }
 
-        pc = nextPc;
+        prevPc = pc;
+        pc     = nextPc;
     }
 
     p_vm->scanCount++;

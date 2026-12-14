@@ -70,6 +70,10 @@ bool PLC_HAL_CheckPassword(const char *p_candidate);
 // Hold the VM scan and make outputs safe around a CPU-stalling flash erase.
 void PLC_HAL_FlashGuard(bool active);
 
+// Fault path: switch DO, PWM, stepper and AO outputs off with register writes only (no HAL,
+// no RTOS). Disables interrupts; for HardFault, Error_Handler, configASSERT and RTOS hooks.
+void PLC_HAL_EmergencyOutputsOff(void);
+
 // Step all active MaraVM threads according to a 5 ms base tick.
 void PLC_HAL_StepVmTick(uint32_t tick5msCount);
 

@@ -58,6 +58,12 @@ static const osThreadAttr_t kCommIoTaskAttr = {
   .stack_size = 512U * 4U,
   .priority   = (osPriority_t) osPriorityBelowNormal,
 };
+
+/* Loop heartbeats (kernel ticks, ms). defaultTask refreshes the IWDG only while both are
+ * recent, so a hung VM or comm task resets the board too, not just a hung defaultTask. */
+#define FREERTOS_HEARTBEAT_MAX_AGE_MS 2000U
+static volatile uint32_t g_freertos_vmBeatMs     = 0U;
+static volatile uint32_t g_freertos_commIoBeatMs = 0U;
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -112,6 +118,9 @@ void MX_FREERTOS_Init(void) {
   /* USER CODE BEGIN RTOS_THREADS */
   g_freertos_vmTaskHandle = osThreadNew(vm_scan_task, NULL, &kVmTaskAttr);
   g_freertos_commIoTaskHandle = osThreadNew(comm_io_task, NULL, &kCommIoTaskAttr);
+  if (defaultTaskHandle == NULL || g_freertos_vmTaskHandle == NULL || g_freertos_commIoTaskHandle == NULL) {
+    Error_Handler();   /* heap too small: never run without the scan or the watchdog task */
+  }
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -142,7 +151,11 @@ void StartDefaultTask(void *argument)
   PLC_HAL_Init();
 
   for (;;) {
-    HAL_IWDG_Refresh(&hiwdg);
+    uint32_t nowMs = osKernelGetTickCount();
+    if ((nowMs - g_freertos_vmBeatMs) < FREERTOS_HEARTBEAT_MAX_AGE_MS &&
+        (nowMs - g_freertos_commIoBeatMs) < FREERTOS_HEARTBEAT_MAX_AGE_MS) {
+      HAL_IWDG_Refresh(&hiwdg);
+    }
     PLC_HAL_PollProtocol();
     osDelay(1);
   }
@@ -158,10 +171,19 @@ static void vm_scan_task(void *p_argument)
   uint32_t lastWake_ms  = osKernelGetTickCount();
 
   for (;;) {
+    g_freertos_vmBeatMs = osKernelGetTickCount();
     PLC_HAL_StepVmTick(tick5msCount);
     tick5msCount++;
     lastWake_ms += 5U;
-    osDelayUntil(lastWake_ms);
+    uint32_t nowMs = osKernelGetTickCount();
+    if ((int32_t)(lastWake_ms - nowMs) < 1) {
+      /* Overrun: osDelayUntil would return at once and this task would starve the protocol,
+       * lwIP and the IWDG refresh. Drop the missed ticks (timers then lag) and yield a tick. */
+      lastWake_ms = nowMs + 1U;
+    }
+    if (osDelayUntil(lastWake_ms) != osOK) {
+      osDelay(1U);   /* the tick moved on since nowMs was read: still yield */
+    }
   }
 }
 
@@ -169,8 +191,25 @@ static void comm_io_task(void *p_argument)
 {
   (void)p_argument;
   for (;;) {
+    g_freertos_commIoBeatMs = osKernelGetTickCount();
     PLC_HAL_StepCommIo();
     osDelay(1);
+  }
+}
+
+void vApplicationStackOverflowHook(TaskHandle_t xTask, char *pcTaskName)
+{
+  (void)xTask;
+  (void)pcTaskName;
+  PLC_HAL_EmergencyOutputsOff();   /* disables IRQs; the IWDG resets the board */
+  for (;;) {
+  }
+}
+
+void vApplicationMallocFailedHook(void)
+{
+  PLC_HAL_EmergencyOutputsOff();
+  for (;;) {
   }
 }
 /* USER CODE END Application */

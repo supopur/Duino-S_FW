@@ -58,6 +58,7 @@
 
 /* USER CODE BEGIN PV */
 volatile uint16_t plc_adc_raw[4] = {0};
+volatile uint8_t  plc_boot_iwdg_reset = 0U;   /* last reset came from the IWDG (read by plc_hal.c) */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -80,7 +81,10 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  /* Record a watchdog reset (the stored program then stays STOPPED), then clear the sticky
+   * reset flags so the next reset reports its own cause. */
+  plc_boot_iwdg_reset = ((RCC->CSR & RCC_CSR_IWDGRSTF) != 0U) ? 1U : 0U;
+  RCC->CSR |= RCC_CSR_RMVF;
   /* USER CODE END 1 */
 
   /* MCU Configuration--------------------------------------------------------*/
@@ -266,7 +270,7 @@ void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
   /* User can add his own implementation to report the HAL error return state */
-  __disable_irq();
+  PLC_HAL_EmergencyOutputsOff();   /* disables IRQs; the IWDG resets the board */
   while (1)
   {
   }
