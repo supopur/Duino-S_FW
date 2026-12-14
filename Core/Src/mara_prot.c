@@ -561,6 +561,14 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
         send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET, PROT_STATUS_ERR_PARAM, 0U);
         return;
     }
+    bool clearPw = false;
+    if (reqLen >= PROT_UNIT_CONFIG_BYTES) {
+        clearPw = ((p_req[83] & 0x01U) != 0U);
+    }
+    if (clearPw && p_prot->transport.kind != PROT_TRANSPORT_USB_CDC) {
+        send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET, PROT_STATUS_ERR_STATE, 0U);
+        return;
+    }
     memcpy(p_prot->unitConfig.unitName, &p_req[0], 16U);
     p_prot->unitConfig.unitName[15] = '\0';
     p_prot->unitConfig.stationId = (p_req[16] >= 1U && p_req[16] <= 247U) ? p_req[16] : 1U;
@@ -582,12 +590,10 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
         p_prot->unitConfig.rs485Mode      = (p_req[48] <= (uint8_t)PROT_RS485_MODE_MODBUS_SLAVE) ? p_req[48] : (uint8_t)PROT_RS485_MODE_MARAPROT;
         p_prot->unitConfig.rs485BaudIndex = (p_req[49] <= 7U) ? p_req[49] : 4U;
     }
-    bool clearPw = false;
     if (reqLen >= PROT_UNIT_CONFIG_BYTES) {
         p_prot->unitConfig.ntpEnabled = p_req[50] ? 1U : 0U;
         memcpy(p_prot->unitConfig.ntpServer, &p_req[51], 32U);
         p_prot->unitConfig.ntpServer[31] = '\0';
-        clearPw = ((p_req[83] & 0x01U) != 0U);
     }
     p_prot->transport.stationId          = p_prot->unitConfig.stationId;
 
@@ -615,6 +621,96 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
 
     p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
     send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET,
+                  saved ? PROT_STATUS_OK : PROT_STATUS_ERR_STORAGE, saved ? 1U : 0U);
+}
+
+static void handle_unit_config_ext_get(ProtInstance_t *p_prot, uint16_t seqId)
+{
+    uint8_t *p_out = &p_prot->txBuf[PROT_HEADER_BYTES];
+    memset(p_out, 0, PROT_UNIT_CONFIG_EXT_BYTES);
+    p_out[0] = (p_prot->unitConfigExt.layoutVersion != 0U)
+             ? p_prot->unitConfigExt.layoutVersion
+             : PROT_UNIT_CONFIG_EXT_VER;
+    p_out[1] = p_prot->unitConfigExt.dstRule;
+    write_u16_le(&p_out[2], (uint16_t)p_prot->unitConfigExt.utcOffsetMin);
+    memcpy(&p_out[4], p_prot->unitConfigExt.dnsServer, 4U);
+    uint8_t flags = 0U;
+    if (p_prot->password[0] != '\0')    { flags |= PROT_CFGX_GET_HAS_PW; }
+    if (p_prot->operatorPin[0] != '\0') { flags |= PROT_CFGX_GET_HAS_PIN; }
+    p_out[8] = flags;
+    send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_EXT_GET, PROT_STATUS_OK, PROT_UNIT_CONFIG_EXT_BYTES);
+}
+
+static void handle_unit_config_ext_set(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p_req, uint16_t reqLen)
+{
+    if (reqLen < PROT_UNIT_CONFIG_EXT_BYTES || p_req[0] != PROT_UNIT_CONFIG_EXT_VER) {
+        send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_EXT_SET, PROT_STATUS_ERR_PARAM, 0U);
+        return;
+    }
+
+    uint8_t flags     = p_req[8];
+    bool    changePw  = ((flags & PROT_CFGX_SET_PW) != 0U);
+    bool    changePin = ((flags & PROT_CFGX_SET_PIN) != 0U);
+    bool    applyTz   = ((flags & PROT_CFGX_SET_TZ) != 0U);
+    bool    applyDns  = ((flags & PROT_CFGX_SET_DNS) != 0U);
+
+    uint8_t newDstRule   = p_prot->unitConfigExt.dstRule;
+    int16_t newOffsetMin = p_prot->unitConfigExt.utcOffsetMin;
+    if (applyTz) {
+        newDstRule   = p_req[1];
+        newOffsetMin = (int16_t)read_u16_le(&p_req[2]);
+        if (newDstRule > PROT_DST_EU || newOffsetMin < -720 || newOffsetMin > 840) {
+            send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_EXT_SET, PROT_STATUS_ERR_PARAM, 0U);
+            return;
+        }
+    }
+
+    char newPw[PROT_MAX_PASSWORD_BYTES + 1U] = {0};
+    if (changePw) {
+        memcpy(newPw, &p_req[10], PROT_MAX_PASSWORD_BYTES);
+        newPw[PROT_MAX_PASSWORD_BYTES] = '\0';
+        /* Clearing the admin password is only allowed over USB CDC to prevent remote lockout/takeover. */
+        if (newPw[0] == '\0' && p_prot->transport.kind != PROT_TRANSPORT_USB_CDC) {
+            send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_EXT_SET, PROT_STATUS_ERR_STATE, 0U);
+            return;
+        }
+    }
+
+    char newPin[PROT_MAX_PIN_BYTES + 1U] = {0};
+    if (changePin) {
+        memcpy(newPin, &p_req[42], PROT_MAX_PIN_BYTES);
+        newPin[PROT_MAX_PIN_BYTES] = '\0';
+    }
+
+    p_prot->unitConfigExt.layoutVersion = PROT_UNIT_CONFIG_EXT_VER;
+    if (applyTz) {
+        p_prot->unitConfigExt.dstRule      = newDstRule;
+        p_prot->unitConfigExt.utcOffsetMin = newOffsetMin;
+    }
+    if (applyDns) {
+        memcpy(p_prot->unitConfigExt.dnsServer, &p_req[4], 4U);
+    }
+    if (changePw) {
+        memcpy(p_prot->password, newPw, sizeof(p_prot->password));
+        p_prot->authRequired = (p_prot->password[0] != '\0');
+    }
+    if (changePin) {
+        memcpy(p_prot->operatorPin, newPin, sizeof(p_prot->operatorPin));
+    }
+
+    bool saved = true;
+    if (p_prot->transport.unit_config_ext_saved != NULL) {
+        bool wasValid = p_prot->authValid;
+        saved = p_prot->transport.unit_config_ext_saved(&p_prot->unitConfigExt,
+                                                        changePw ? p_prot->password : NULL, changePw,
+                                                        changePin ? p_prot->operatorPin : NULL, changePin);
+        p_prot->authValid = wasValid;
+    }
+    memset(newPw, 0, sizeof(newPw));
+    memset(newPin, 0, sizeof(newPin));
+
+    p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
+    send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_EXT_SET,
                   saved ? PROT_STATUS_OK : PROT_STATUS_ERR_STORAGE, saved ? 1U : 0U);
 }
 
@@ -958,8 +1054,10 @@ static void dispatch_frame(ProtInstance_t *p_prot)
         }
         case PROT_OP_MQTT_CONFIG_GET:  handle_mqtt_config_get(p_prot, seqId); break;
         case PROT_OP_MQTT_CONFIG_SET:  handle_mqtt_config_set(p_prot, seqId, p_payload, payloadLen); break;
-        case PROT_OP_MQTT_MAP_GET:     handle_mqtt_map_get(p_prot, seqId, p_payload, payloadLen); break;
-        case PROT_OP_MQTT_MAP_SET:     handle_mqtt_map_set(p_prot, seqId, p_payload, payloadLen); break;
+        case PROT_OP_MQTT_MAP_GET:        handle_mqtt_map_get(p_prot, seqId, p_payload, payloadLen); break;
+        case PROT_OP_MQTT_MAP_SET:        handle_mqtt_map_set(p_prot, seqId, p_payload, payloadLen); break;
+        case PROT_OP_UNIT_CONFIG_EXT_GET: handle_unit_config_ext_get(p_prot, seqId); break;
+        case PROT_OP_UNIT_CONFIG_EXT_SET: handle_unit_config_ext_set(p_prot, seqId, p_payload, payloadLen); break;
         case PROT_OP_FW_ENTER_ROM_DFU: {
             if (p_prot->transport.enter_dfu == NULL) {
                 // ROM DFU works only over USB; elsewhere it would leave the PLC offline.
@@ -1030,6 +1128,9 @@ bool PROT_Init(ProtInstance_t *p_prot, VmInstance_t *p_vm, const ProtTransport_t
     p_prot->unitConfig.watchdogEnabled   = 1U;
     p_prot->unitConfig.rs485Mode         = (uint8_t)PROT_RS485_MODE_MARAPROT;
     p_prot->unitConfig.rs485BaudIndex    = 4U;
+    p_prot->unitConfigExt.layoutVersion  = PROT_UNIT_CONFIG_EXT_VER;
+    p_prot->unitConfigExt.dstRule        = PROT_DST_NONE;
+    p_prot->unitConfigExt.utcOffsetMin   = 0;
     return true;
 }
 

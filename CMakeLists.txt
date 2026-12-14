@@ -60,6 +60,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/ch455g.c
     Core/Src/ds18b20.c
     Core/Src/ds18b20_bus.c
+    Core/Src/http_auth.c
     Core/Src/http_server.c
     Core/Src/hw_tim7.c
     Core/Src/i2c_lite.c
@@ -79,6 +80,7 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Core/Src/soft_fp.c
     Core/Src/sntp_client.c
     Core/Src/tmp75.c
+    Core/Src/tz.c
 )
 
 # Add include paths

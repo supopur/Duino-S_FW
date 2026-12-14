@@ -22,4 +22,7 @@ run test_mara_crypto "$ROOT/tests/host/test_mara_crypto.c" "$ROOT/Core/Src/mara_
 run test_modbus_rtu  "$ROOT/tests/host/test_modbus_rtu.c"  "$ROOT/Core/Src/modbus_rtu.c"
 run test_net_parse   "$ROOT/tests/host/test_net_parse.c"   "$ROOT/Core/Src/net_parse.c"
 run test_mara_vm     "$ROOT/tests/host/test_mara_vm.c"     "$ROOT/Core/Src/mara_vm.c"
+run test_tz          "$ROOT/tests/host/test_tz.c"          "$ROOT/Core/Src/tz.c" "$ROOT/Core/Src/mara_vm.c"
+run test_http_auth   "$ROOT/tests/host/test_http_auth.c"   "$ROOT/Core/Src/http_auth.c" "$ROOT/Core/Src/mara_crypto.c"
+run test_unit_cfg_ext "$ROOT/tests/host/test_unit_config_ext.c" "$ROOT/Core/Src/mara_crypto.c"
 [ $fail -eq 0 ] && echo "ALL HOST TESTS PASSED" || { echo "HOST TESTS FAILED"; exit 1; }

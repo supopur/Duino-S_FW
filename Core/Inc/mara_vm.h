@@ -220,6 +220,7 @@ typedef struct {
     bool     (*rtc_set_unix_sec)(int64_t unixSec);
     bool     (*set_station_id)(uint8_t stationId);
     bool     (*system_cmd)(uint8_t cmd, int32_t arg);
+    int64_t  (*tz_utc_to_local)(int64_t utcSec);
 } VmHalVtable_t;
 
 typedef struct {

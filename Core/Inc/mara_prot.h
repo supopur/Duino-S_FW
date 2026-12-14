@@ -33,6 +33,17 @@ extern "C" {
 #define PROT_UNIT_CONFIG_BYTES     84U
 #define PROT_MAX_MODBUS_MAP_ENTRIES 64U
 #define PROT_UNIT_PASSWORD_BYTES   10U    /* UNIT_CONFIG_SET password field, bytes 38..47 */
+#define PROT_UNIT_CONFIG_EXT_BYTES 64U
+#define PROT_UNIT_CONFIG_EXT_VER   1U
+#define PROT_MAX_PIN_BYTES         16U
+#define PROT_DST_NONE              0U
+#define PROT_DST_EU                1U
+#define PROT_CFGX_GET_HAS_PW       0x01U
+#define PROT_CFGX_GET_HAS_PIN      0x02U
+#define PROT_CFGX_SET_PW           0x01U
+#define PROT_CFGX_SET_PIN          0x02U
+#define PROT_CFGX_SET_TZ           0x04U
+#define PROT_CFGX_SET_DNS          0x08U
 #define PROT_RX_GAP_TIMEOUT_MS     500U   /* a partial frame idle this long is dropped */
 #define PROT_UPLOAD_IDLE_MS        10000U /* an upload with no chunk this long is aborted */
 #define PROT_AUTH_MAX_FAILS        5U     /* failed AUTH_VERIFYs before the lockout */
@@ -151,6 +162,13 @@ typedef struct {
     char     ntpServer[32];  /* Null-terminated hostname/IPv4, default "pool.ntp.org" */
 } ProtUnitConfig_t;
 
+typedef struct {
+    uint8_t layoutVersion;   /* 1 */
+    uint8_t dstRule;         /* PROT_DST_NONE (0) or PROT_DST_EU (1) */
+    int16_t utcOffsetMin;    /* -720..+840 (standard time offset from UTC) */
+    uint8_t dnsServer[4];    /* 0.0.0.0 = automatic */
+} ProtUnitConfigExt_t;
+
 typedef enum {
     PROT_STATUS_OK = 0,
     PROT_STATUS_ERR_CRC,
@@ -187,6 +205,8 @@ typedef enum {
     PROT_OP_MQTT_CONFIG_SET  = 0x56,
     PROT_OP_MQTT_MAP_GET     = 0x57,
     PROT_OP_MQTT_MAP_SET     = 0x58,
+    PROT_OP_UNIT_CONFIG_EXT_GET = 0x59,
+    PROT_OP_UNIT_CONFIG_EXT_SET = 0x5A,
     PROT_OP_FW_ENTER_ROM_DFU = 0xF3
 } ProtOpcode_t;
 
@@ -233,6 +253,9 @@ typedef struct {
     bool                (*mqtt_map_set_page)(uint8_t total, uint8_t offset,
                                              const ProtMqttMapEntry_t *p_entries, uint8_t count,
                                              bool *p_committed);
+    bool                (*unit_config_ext_saved)(const ProtUnitConfigExt_t *p_ext,
+                                                 const char *p_password, bool changePw,
+                                                 const char *p_pin, bool changePin);
 } ProtTransport_t;
 
 typedef struct {
@@ -266,6 +289,8 @@ typedef struct {
     uint8_t         sessionKey[PROT_AUTH_KEY_BYTES];
     char            password[PROT_MAX_PASSWORD_BYTES + 1U];
     ProtUnitConfig_t unitConfig;
+    ProtUnitConfigExt_t unitConfigExt;
+    char            operatorPin[PROT_MAX_PIN_BYTES + 1U];
 } ProtInstance_t;
 
 // Initialize MaraProt server instance bound to a MaraVM and transport callbacks.

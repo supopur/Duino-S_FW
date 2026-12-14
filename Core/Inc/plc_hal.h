@@ -28,9 +28,11 @@ extern "C" {
 #define PLC_HAL_EEPROM_MQTT_CFG_ADDR 0x7300U   /* PlcEepromMqttConfig_t, 204 B */
 #define PLC_HAL_EEPROM_MQTT_MAP_ADDR 0x7400U   /* PlcEepromMqttMap_t, 1036 B (ends 0x780C) */
 #define PLC_HAL_EEPROM_MBMAP_ADDR   0x7C00U
+#define PLC_HAL_EEPROM_CFGX_ADDR    0x7E40U   /* PlcEepromUnitConfigExt_t, 40 B (ends 0x7E68) */
 #define PLC_HAL_EEPROM_CFG_ADDR     0x7F80U
 #define PLC_HAL_EEPROM_MAGIC        0x4D464C45U
 #define PLC_HAL_EEPROM_CFG_MAGIC    0x55434647U
+#define PLC_HAL_EEPROM_CFGX_MAGIC   0x55434658U
 #define PLC_HAL_EEPROM_MBMAP_MAGIC  0x4D424D50U
 #define PLC_HAL_EEPROM_RET_MAGIC    0x52455431U
 #define PLC_HAL_EEPROM_MQTT_CFG_MAGIC 0x4D514346U
@@ -51,6 +53,9 @@ void PLC_HAL_LoadUnitConfig(void);
 // Return pointer to active unit/network configuration.
 const ProtUnitConfig_t *PLC_HAL_GetUnitConfig(void);
 
+// Return pointer to active extended unit configuration (time zone, DST, DNS).
+const ProtUnitConfigExt_t *PLC_HAL_GetUnitConfigExt(void);
+
 // Initialize EEPROM, load any stored MFLW program, and initialize MaraVM + MaraProt.
 bool PLC_HAL_Init(void);
 
@@ -66,6 +71,17 @@ uint16_t PLC_HAL_HttpMara(const uint8_t *p_req, uint16_t reqLen, uint8_t *p_resp
 
 // Constant-time comparison against the unit password.
 bool PLC_HAL_CheckPassword(const char *p_candidate);
+
+// Constant-time comparison against the operator PIN (or admin password when no PIN is set).
+bool PLC_HAL_CheckOperatorPin(const char *p_candidate);
+
+// Verify X-Admin-Auth MAC against the active admin password in constant time.
+bool PLC_HAL_VerifyAdminAuth(const uint8_t nonce[16], const char *p_method,
+                             const char *p_path, const uint8_t bodySha256[32],
+                             const uint8_t candMac[32]);
+
+// Generate 32 bits from the hardware RNG (or tick fallback).
+uint32_t PLC_HAL_RngNext(void);
 
 // Hold the VM scan and make outputs safe around a CPU-stalling flash erase.
 void PLC_HAL_FlashGuard(bool active);

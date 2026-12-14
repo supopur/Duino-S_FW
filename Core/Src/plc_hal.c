@@ -7,6 +7,7 @@
 #include "cmsis_os.h"
 #include "dac.h"
 #include "ds18b20.h"
+#include "http_auth.h"
 #include "http_server.h"
 #include "hw_tim7.h"
 #include "i2c.h"
@@ -24,6 +25,7 @@
 #include "sntp_client.h"
 #include "tim.h"
 #include "tmp75.h"
+#include "tz.h"
 #include "usart.h"
 #include "usbd_cdc_if.h"
 #include <math.h>
@@ -93,6 +95,21 @@ typedef struct {
     ProtUnitConfig_t config;
     char             password[PROT_MAX_PASSWORD_BYTES + 1U];
 } PlcEepromUnitConfig_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t crc32;
+    uint8_t  layoutVersion;
+    uint8_t  dstRule;
+    int16_t  utcOffsetMin;
+    uint8_t  dnsServer[4];
+    char     operatorPin[PROT_MAX_PIN_BYTES + 1U];
+    uint8_t  reserved[7];
+} PlcEepromUnitConfigExt_t;
+
+_Static_assert(sizeof(PlcEepromUnitConfigExt_t) == 40U, "PlcEepromUnitConfigExt_t size changed");
+_Static_assert((PLC_HAL_EEPROM_CFGX_ADDR + sizeof(PlcEepromUnitConfigExt_t)) <= PLC_HAL_EEPROM_CFG_ADDR,
+               "extended unit config overlaps base unit config");
 
 typedef struct {
     uint32_t             magic;
@@ -196,14 +213,17 @@ static volatile uint16_t g_plc_hal_tcpResetHead = 0U;   /* ring bytes before thi
 static volatile bool     g_plc_hal_rs485CfgPending = false;   /* re-init the UART once TX is idle */
 static uint32_t          g_plc_hal_dsPinMask = 0U;      /* DIO pins the program uses as DS18B20 buses */
 static uint16_t          g_plc_hal_boundTcpPort = 0U;
-static ProtUnitConfig_t  g_plc_hal_unitConfig;
-static char              g_plc_hal_password[PROT_MAX_PASSWORD_BYTES + 1U] = "admin";
-static bool              g_plc_hal_unitConfigLoaded = false;
-static bool              g_plc_hal_netCfgPending = false;
-static uint32_t          g_plc_hal_netCfgApplyTickMs = 0U;
-static volatile bool     g_plc_hal_stationIdSavePending = false;
+static ProtUnitConfig_t    g_plc_hal_unitConfig;
+static ProtUnitConfigExt_t g_plc_hal_unitConfigExt;
+static char                g_plc_hal_password[PROT_MAX_PASSWORD_BYTES + 1U] = "admin";
+static char                g_plc_hal_operatorPin[PROT_MAX_PIN_BYTES + 1U];
+static bool                g_plc_hal_unitConfigLoaded = false;
+static bool                g_plc_hal_netCfgPending = false;
+static uint32_t            g_plc_hal_netCfgApplyTickMs = 0U;
+static volatile bool       g_plc_hal_stationIdSavePending = false;
 
 static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec);
+static uint32_t unit_config_ext_crc32(const PlcEepromUnitConfigExt_t *p_rec);
 
 static ProtMqttConfig_t   g_plc_hal_mqttCfg;
 static PlcEepromMqttMap_t g_plc_hal_mqttMapStage;      /* page staging + EEPROM image */
@@ -1295,6 +1315,13 @@ static bool hal_rtc_set_unix_sec(int64_t unixSec)
     }
     HAL_RTCEx_BKUPWrite(&hrtc, RTC_BKP_DR1, 0x32F2U);
     return true;
+}
+
+static int64_t hal_tz_utc_to_local(int64_t utcSec)
+{
+    return TZ_UtcToLocal(utcSec,
+                         g_plc_hal_unitConfigExt.utcOffsetMin,
+                         g_plc_hal_unitConfigExt.dstRule);
 }
 
 static uint32_t hal_rng_next(void)
@@ -3169,6 +3196,21 @@ static void set_default_unit_config(void)
     g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
 }
 
+static uint32_t unit_config_ext_crc32(const PlcEepromUnitConfigExt_t *p_rec)
+{
+    return VM_CalcCrc32((const uint8_t *)&p_rec->layoutVersion,
+                        (uint32_t)(sizeof(*p_rec) - offsetof(PlcEepromUnitConfigExt_t, layoutVersion)));
+}
+
+static void set_default_unit_config_ext(void)
+{
+    memset(&g_plc_hal_unitConfigExt, 0, sizeof(g_plc_hal_unitConfigExt));
+    g_plc_hal_unitConfigExt.layoutVersion = PROT_UNIT_CONFIG_EXT_VER;
+    g_plc_hal_unitConfigExt.dstRule       = PROT_DST_NONE;
+    g_plc_hal_unitConfigExt.utcOffsetMin  = 0;
+    memset(g_plc_hal_operatorPin, 0, sizeof(g_plc_hal_operatorPin));
+}
+
 void PLC_HAL_SyncCommModeFromEeprom(void)
 {
     /* Called early in main() right after MX_I2C1_Init(), before FreeRTOS/ETH/USB init.
@@ -3209,6 +3251,7 @@ void PLC_HAL_LoadUnitConfig(void)
         return;
     }
     set_default_unit_config();
+    set_default_unit_config_ext();
     ensure_eeprom_ready();
     if (g_plc_hal_eepromReady) {
         PlcEepromUnitConfig_t rec;
@@ -3235,6 +3278,23 @@ void PLC_HAL_LoadUnitConfig(void)
             memcpy(g_plc_hal_password, rec.password, sizeof(g_plc_hal_password));
             g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
         }
+
+        PlcEepromUnitConfigExt_t recExt;
+        eeprom_lock();
+        Bl24c256aStatus_t stExt = BL24C256A_READ_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_CFGX_ADDR, &recExt);
+        eeprom_unlock();
+        if (stExt == BL24C256A_OK &&
+            recExt.magic == PLC_HAL_EEPROM_CFGX_MAGIC &&
+            recExt.layoutVersion == PROT_UNIT_CONFIG_EXT_VER &&
+            recExt.crc32 == unit_config_ext_crc32(&recExt)) {
+            g_plc_hal_unitConfigExt.layoutVersion = PROT_UNIT_CONFIG_EXT_VER;
+            g_plc_hal_unitConfigExt.dstRule       = (recExt.dstRule <= PROT_DST_EU) ? recExt.dstRule : PROT_DST_NONE;
+            g_plc_hal_unitConfigExt.utcOffsetMin  = TZ_OffsetMinValid(recExt.utcOffsetMin) ? recExt.utcOffsetMin : 0;
+            memcpy(g_plc_hal_unitConfigExt.dnsServer, recExt.dnsServer, 4U);
+            memcpy(g_plc_hal_operatorPin, recExt.operatorPin, sizeof(g_plc_hal_operatorPin));
+            g_plc_hal_operatorPin[PROT_MAX_PIN_BYTES] = '\0';
+        }
+        memset(&recExt, 0, sizeof(recExt));
     }
     g_plc_hal_unitConfigLoaded = true;
 }
@@ -3243,16 +3303,29 @@ const ProtUnitConfig_t *PLC_HAL_GetUnitConfig(void)
 {
     if (!g_plc_hal_unitConfigLoaded) {
         set_default_unit_config();
+        set_default_unit_config_ext();
     }
     return &g_plc_hal_unitConfig;
+}
+
+const ProtUnitConfigExt_t *PLC_HAL_GetUnitConfigExt(void)
+{
+    if (!g_plc_hal_unitConfigLoaded) {
+        set_default_unit_config();
+        set_default_unit_config_ext();
+    }
+    return &g_plc_hal_unitConfigExt;
 }
 
 static void sync_prot_unit_config(ProtInstance_t *p_prot)
 {
     p_prot->unitConfig          = g_plc_hal_unitConfig;
+    p_prot->unitConfigExt       = g_plc_hal_unitConfigExt;
     p_prot->transport.stationId = g_plc_hal_unitConfig.stationId;
     strncpy(p_prot->password, g_plc_hal_password, PROT_MAX_PASSWORD_BYTES);
     p_prot->password[PROT_MAX_PASSWORD_BYTES] = '\0';
+    strncpy(p_prot->operatorPin, g_plc_hal_operatorPin, PROT_MAX_PIN_BYTES);
+    p_prot->operatorPin[PROT_MAX_PIN_BYTES] = '\0';
     p_prot->authRequired = (p_prot->password[0] != '\0');
 }
 
@@ -3314,6 +3387,74 @@ static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
         g_plc_hal_netCfgApplyTickMs = HAL_GetTick() + 150U;
     }
     return saved;
+}
+
+static bool hal_unit_config_ext_saved(const ProtUnitConfigExt_t *p_ext,
+                                      const char *p_password, bool changePw,
+                                      const char *p_pin, bool changePin)
+{
+    if (p_ext == NULL) {
+        return false;
+    }
+    const ProtUnitConfigExt_t oldExt = g_plc_hal_unitConfigExt;
+    g_plc_hal_unitConfigExt               = *p_ext;
+    g_plc_hal_unitConfigExt.layoutVersion = PROT_UNIT_CONFIG_EXT_VER;
+    if (g_plc_hal_unitConfigExt.dstRule > PROT_DST_EU) {
+        g_plc_hal_unitConfigExt.dstRule = PROT_DST_NONE;
+    }
+    if (!TZ_OffsetMinValid(g_plc_hal_unitConfigExt.utcOffsetMin)) {
+        g_plc_hal_unitConfigExt.utcOffsetMin = 0;
+    }
+
+    bool pwChanged = false;
+    if (changePw && p_password != NULL) {
+        pwChanged = (strncmp(g_plc_hal_password, p_password, PROT_MAX_PASSWORD_BYTES) != 0);
+        strncpy(g_plc_hal_password, p_password, PROT_MAX_PASSWORD_BYTES);
+        g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
+    }
+    if (changePin && p_pin != NULL) {
+        strncpy(g_plc_hal_operatorPin, p_pin, PROT_MAX_PIN_BYTES);
+        g_plc_hal_operatorPin[PROT_MAX_PIN_BYTES] = '\0';
+    }
+
+    sync_prot_unit_config(&g_plc_hal_prot);
+    sync_prot_unit_config(&g_plc_hal_rs485Prot);
+    if (pwChanged) {
+        PROT_Logout(&g_plc_hal_prot);
+        PROT_Logout(&g_plc_hal_rs485Prot);
+    }
+
+    bool saved = true;
+    if (changePw) {
+        PlcEepromUnitConfig_t cfgRec;
+        memset(&cfgRec, 0, sizeof(cfgRec));
+        cfgRec.magic  = PLC_HAL_EEPROM_CFG_MAGIC;
+        cfgRec.config = g_plc_hal_unitConfig;
+        memcpy(cfgRec.password, g_plc_hal_password, sizeof(cfgRec.password));
+        cfgRec.crc32  = unit_config_crc32(&cfgRec);
+        saved = eeprom_update_record(PLC_HAL_EEPROM_CFG_ADDR, &cfgRec, sizeof(cfgRec));
+        memset(&cfgRec, 0, sizeof(cfgRec));
+    }
+
+    PlcEepromUnitConfigExt_t extRec;
+    memset(&extRec, 0, sizeof(extRec));
+    extRec.magic         = PLC_HAL_EEPROM_CFGX_MAGIC;
+    extRec.layoutVersion = g_plc_hal_unitConfigExt.layoutVersion;
+    extRec.dstRule       = g_plc_hal_unitConfigExt.dstRule;
+    extRec.utcOffsetMin  = g_plc_hal_unitConfigExt.utcOffsetMin;
+    memcpy(extRec.dnsServer, g_plc_hal_unitConfigExt.dnsServer, 4U);
+    memcpy(extRec.operatorPin, g_plc_hal_operatorPin, sizeof(extRec.operatorPin));
+    norm_text_field(extRec.operatorPin, sizeof(extRec.operatorPin), false);
+    extRec.crc32         = unit_config_ext_crc32(&extRec);
+    bool extSaved = eeprom_update_record(PLC_HAL_EEPROM_CFGX_ADDR, &extRec, sizeof(extRec));
+    memset(&extRec, 0, sizeof(extRec));
+
+    if (PLC_HAL_IsEthMode() &&
+        memcmp(oldExt.dnsServer, g_plc_hal_unitConfigExt.dnsServer, 4U) != 0) {
+        /* Only dnsServer changed: update lwIP DNS without restarting DHCP or dropping TCP. */
+        LWIP_ApplyDnsConfig();
+    }
+    return saved && extSaved;
 }
 
 static bool hal_get_sys_info(uint8_t *p_ethUp, uint8_t *p_stationId, uint32_t *p_uptimeMs)
@@ -3416,6 +3557,23 @@ bool PLC_HAL_CheckPassword(const char *p_candidate)
     return diff == 0U;
 }
 
+bool PLC_HAL_CheckOperatorPin(const char *p_candidate)
+{
+    return HTTP_AuthCheckPin(p_candidate, g_plc_hal_operatorPin, g_plc_hal_password);
+}
+
+bool PLC_HAL_VerifyAdminAuth(const uint8_t nonce[16], const char *p_method,
+                             const char *p_path, const uint8_t bodySha256[32],
+                             const uint8_t candMac[32])
+{
+    return HTTP_AuthVerifyMac(g_plc_hal_password, nonce, p_method, p_path, bodySha256, candMac);
+}
+
+uint32_t PLC_HAL_RngNext(void)
+{
+    return hal_rng_next();
+}
+
 void PLC_HAL_FlashGuard(bool active)
 {
     if (!active) {
@@ -3465,7 +3623,8 @@ bool PLC_HAL_Init(void)
         .get_sys_info     = hal_get_sys_info,
         .rtc_set_unix_sec = hal_rtc_set_unix_sec,
         .set_station_id   = hal_set_station_id,
-        .system_cmd       = hal_system_cmd
+        .system_cmd       = hal_system_cmd,
+        .tz_utc_to_local  = hal_tz_utc_to_local
     };
 
     if (VM_Init(&g_plc_hal_vm, &vtable) != VM_OK) {
@@ -3515,12 +3674,13 @@ bool PLC_HAL_Init(void)
         .mqtt_config_get   = hal_mqtt_config_get,
         .mqtt_config_set   = hal_mqtt_config_set,
         .mqtt_map_get      = hal_mqtt_map_get,
-        .mqtt_map_set_page = hal_mqtt_map_set_page
+        .mqtt_map_set_page = hal_mqtt_map_set_page,
+        .unit_config_ext_saved = hal_unit_config_ext_saved
     };
 
     bool ok = PROT_Init(&g_plc_hal_prot, &g_plc_hal_vm, &transport);
     if (ok) {
-        g_plc_hal_prot.unitConfig = g_plc_hal_unitConfig;
+        sync_prot_unit_config(&g_plc_hal_prot);
     }
 
     if (ethMode) {
@@ -3538,7 +3698,7 @@ bool PLC_HAL_Init(void)
     rs485Transport.enter_dfu       = NULL;
     bool rs485Ok = PROT_Init(&g_plc_hal_rs485Prot, &g_plc_hal_vm, &rs485Transport);
     if (rs485Ok) {
-        g_plc_hal_rs485Prot.unitConfig = g_plc_hal_unitConfig;
+        sync_prot_unit_config(&g_plc_hal_rs485Prot);
         rs485_apply_uart_config();
         start_rs485_rx_dma();
     }

@@ -262,14 +262,14 @@ Read the unit configuration.
 | `49` | 1 | `uint8_t rs485BaudIndex`: `0..7` = `9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600` (invalid = `4`) |
 | `50` | 1 | `uint8_t ntpEnabled` (`0`/`1`, default `0`) |
 | `51` | 32 | `char[32]` NTP server host name or IPv4, null-terminated (default `pool.ntp.org`) |
-| `83` | 1 | flags. SET: bit `0` = clear the password (no login needed afterwards). GET: bit `1` = the unit runs in Ethernet mode (else USB). |
+| `83` | 1 | flags. SET: bit `0` (`0x01`) = clear the admin password (USB CDC only; returns `PROT_STATUS_ERR_STATE` on TCP/RS-485/HTTP). GET: bit `1` (`0x02`) = the unit runs in Ethernet mode (else USB). |
 
 ### `0x52`: `PROT_OP_UNIT_CONFIG_SET`
 Save and apply the unit configuration.
 - **Request (`48`, `50` or `84` bytes):** the `0x51` layout. A `48`-byte request leaves the RS-485 settings, NTP settings and flags unchanged; a `50`-byte request leaves the NTP settings and flags unchanged.
 - **Response (`1` byte):** `[0]` `1`, sent before the settings take effect.
-- RS-485 baud changes are applied once this response has left the UART. Network changes are applied about `150` ms after the response.
-- **Password:** at most `10` bytes are stored. A longer password is cut to `10` bytes, and a host that logs in with the full string is then rejected, so hosts must limit the field to `10` bytes (UTF-8, cut on a character boundary). The password also serves as the Web HMI PIN.
+- RS-485 baud changes are applied once this response has left the UART. Network changes are applied about `150` ms after the response (only when IP mode, IP, mask, gateway, TCP port or unit name changed; saving non-network fields or unchanged settings does not restart DHCP or drop TCP connections).
+- **Password:** the unit's admin password is up to `32` bytes (`PROT_MAX_PASSWORD_BYTES`). In this legacy frame, bytes `38..47` hold up to `10` bytes (`PROT_UNIT_PASSWORD_BYTES`); when `byte[38] != 0`, the full password is set to those `1..10` bytes (overwriting any longer password previously set via `0x5A`). Use `0x5A` (`PROT_OP_UNIT_CONFIG_EXT_SET`) to set an `11..32`-byte password. Clearing the password via byte `83` bit `0` is allowed only over `PROT_TRANSPORT_USB_CDC` (`PROT_STATUS_ERR_STATE` elsewhere).
 - When the password is set, changed or cleared, every other transport's session is logged out. The session that sent the request stays logged in with its current session key.
 
 ### `0x53`: `PROT_OP_MODBUS_MAP_GET`
@@ -342,6 +342,32 @@ Replace the MQTT publish map, sending pages in order from offset `0`. The last p
 - Failed connections retry with backoff from 2 s up to 60 s. Every row is republished after a reconnect or a map change.
 - These opcodes are not served by the Web HMI (HTTP) transport.
 
+### `0x59`: `PROT_OP_UNIT_CONFIG_EXT_GET`
+Read the extended unit configuration (time zone, DST, DNS, password/PIN presence). Login required on every transport; **not** allowed over HTTP (`403`).
+- **Request:** Empty (`0` bytes).
+- **Response (`64` bytes, little-endian):** the layout below. Neither the admin password (`10..41`) nor the operator PIN (`42..57`) is ever returned (those bytes are `0`).
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0` | 1 | `uint8_t layoutVersion` (`1`) |
+| `1` | 1 | `uint8_t dstRule`: `0` = none (default), `1` = EU (last Sunday of March `01:00` UTC to last Sunday of October `01:00` UTC) |
+| `2` | 2 | `int16_t utcOffsetMin`: standard time offset from UTC in minutes (`-720..+840`, default `0`) |
+| `4` | 4 | `uint8_t[4] dnsServer`: IPv4 address (`0.0.0.0` = automatic: DHCP-supplied servers in DHCP mode; gateway then `1.1.1.1` in static mode) |
+| `8` | 1 | `flags`. GET: bit `0` (`0x01`) = admin password is set, bit `1` (`0x02`) = operator PIN is set. SET: bit `0` (`0x01`) = change admin password, bit `1` (`0x02`) = change operator PIN, bit `2` (`0x04`) = apply time zone fields (`dstRule`, `utcOffsetMin`), bit `3` (`0x08`) = apply `dnsServer`. |
+| `9` | 1 | reserved (`0`) |
+| `10` | 32 | SET only: new admin password, UTF-8, NUL-padded, up to `32` bytes (`PROT_MAX_PASSWORD_BYTES`). GET returns zeros. |
+| `42` | 16 | SET only: new operator PIN, NUL-padded, up to `16` bytes (`PROT_MAX_PIN_BYTES`). GET returns zeros. |
+| `58` | 6 | reserved (`0`) |
+
+### `0x5A`: `PROT_OP_UNIT_CONFIG_EXT_SET`
+Save and apply the extended unit configuration. Login required on every transport; **not** allowed over HTTP (`403`).
+- **Request (`64` bytes):** the `0x59` layout (`layoutVersion` must be `1`). Only fields whose bit in `flags` (`byte[8]`) is set are validated and applied.
+- **Response (`1` byte):** `[0]` `1`. `PROT_STATUS_ERR_PARAM` for a short frame, unknown `layoutVersion`, `dstRule > 1` or `utcOffsetMin` outside `-720..+840`; `PROT_STATUS_ERR_STORAGE` if the EEPROM write fails.
+- **Clearing the admin password:** sending `flags` bit `0` set with an empty admin password (`byte[10] == 0`) clears the admin password and is allowed **only** over `PROT_TRANSPORT_USB_CDC` (`PROT_STATUS_ERR_STATE` on TCP or RS-485). Clearing the operator PIN (`flags` bit `1` with `byte[42] == 0`) is allowed on any non-HTTP transport.
+- Changing or clearing the admin password logs out every other transport's session while the caller stays logged in.
+- Changing `dnsServer` updates lwIP's resolver immediately without restarting DHCP or dropping active TCP connections.
+- Time zone (`utcOffsetMin` and `dstRule`) is used by `VM_OP_WEEKLY_SCHED`; the hardware RTC and `RTC_GET`/`RTC_SET` remain UTC.
+
 ### `0xF3`: `PROT_OP_FW_ENTER_ROM_DFU`
 Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF0000`). Accepted only over USB CDC: the ROM bootloader offers only USB DFU and has no timeout, so over TCP, RS-485 or HTTP the request is refused with `PROT_STATUS_ERR_OPCODE`.
 - **Request (`4` bytes):**
@@ -373,9 +399,50 @@ Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF000
 
 ## 6. HTTP Transport (Web HMI)
 
-In Ethernet mode the Web HMI server forwards single MaraProt frames: `POST /api/mara` with one complete request frame as the body (`application/octet-stream`); the response body is the response frame.
-- The body length must equal `12 + payloadLen`, and encrypted frames are rejected (`400`).
-- Allowed without a PIN: `PING`, `GET_INFO`, `VM_STATUS`, `SLOT_READ_BATCH`, `WATCH_SUBSCRIBE`, `WATCH_POLL`, `RTC_GET`.
-- Allowed with the PIN (the unit password) in the `X-Hmi-Pin` header: `SLOT_WRITE_BATCH`, `VM_CONTROL`, `RTC_SET`, `UNIT_CONFIG_SET`, `MODBUS_MAP_SET`. A missing or wrong PIN returns `401`.
-- Every other opcode returns `403`, including `MODBUS_MAP_GET`, `UNIT_CONFIG_GET`, uploads and DFU.
-- There is no MaraProt login on this transport; `GET_INFO` reports `transportKind = 1` (TCP/IP). A frame that is not answered (for example one with the response flag set) returns `400`.
+In Ethernet mode the Web HMI server serves:
+- `GET /` (or `/index.html`): Web HMI from flash sector 7 (or built-in fallback page).
+- `GET /api/nonce`: returns `200 OK` (`application/json`) `{"nonce":"<32 hex chars>"}` — `16` random bytes, single-use, valid for `30` s, at most `8` outstanding (oldest evicted when full).
+- `POST /api/mara`: executes one MaraProt frame (`application/octet-stream`); response body is the response frame. The body length must equal `12 + payloadLen`, and encrypted frames (`PROT_FLAG_ENCRYPTED`) are rejected (`400 Bad Request`). There is no MaraProt session/login on HTTP (`GET_INFO` reports `transportKind = 1` TCP/IP; frames with `PROT_FLAG_RESPONSE` return `400`).
+- `POST /api/hmi`: replaces the Web HMI stored in flash sector 7 (requires `X-Admin-Auth`).
+
+All `POST` requests must carry a `Host` header matching this unit (IPv4 address, hostname, `hostname.local`, or NetBIOS name, with optional port); otherwise the server responds `403 Forbidden` to prevent DNS rebinding.
+
+### Opcode Whitelist (`POST /api/mara`)
+| Access level | Opcodes | Required credential |
+| --- | --- | --- |
+| Open | `PING` (`0x01`), `GET_INFO` (`0x02`), `VM_STATUS` (`0x10`), `WATCH_SUBSCRIBE` (`0x30`), `WATCH_POLL` (`0x31`), `SLOT_READ_BATCH` (`0x32`), `RTC_GET` (`0x40`) | None |
+| Operator | `SLOT_WRITE_BATCH` (`0x33`) | `X-Hmi-Pin` (or `X-Admin-Auth`) |
+| Admin | `VM_CONTROL` (`0x11`), `RTC_SET` (`0x41`), `UNIT_CONFIG_SET` (`0x52`), `MODBUS_MAP_SET` (`0x54`) | `X-Admin-Auth` |
+| Denied (`403`) | All other opcodes (`UNIT_CONFIG_GET`, `UNIT_CONFIG_EXT_GET` `0x59`, `UNIT_CONFIG_EXT_SET` `0x5A`, `MODBUS_MAP_GET`, `MQTT_*`, `ONEWIRE_SCAN`, `VM_UPLOAD_*`, `AUTH_*`, `FW_ENTER_ROM_DFU` `0xF3`) | Never allowed over HTTP |
+
+### Operator PIN (`X-Hmi-Pin`)
+- Plain-text operator PIN (`UNIT_CONFIG_EXT_SET` bytes `42..57`). While no operator PIN is set, the admin password is accepted in `X-Hmi-Pin` so existing Web HMIs keep writing slots.
+- `X-Hmi-Pin` never grants admin rights (`VM_CONTROL`, `RTC_SET`, `UNIT_CONFIG_SET`, `MODBUS_MAP_SET`, `POST /api/hmi`), even when it carries the admin password. Legacy Maraview HMI deploy (`POST /api/hmi` using `X-Hmi-Pin`) is no longer accepted and must use `X-Admin-Auth`.
+- Missing or wrong `X-Hmi-Pin` returns `401 Unauthorized`. `5` consecutive failures from one client IP lock out that IP for `10` s.
+
+### Admin Authentication (`X-Admin-Auth`)
+Admin operations (`VM_CONTROL`, `RTC_SET`, `UNIT_CONFIG_SET`, `MODBUS_MAP_SET` on `POST /api/mara`, and `POST /api/hmi`) require a fresh nonce from `GET /api/nonce` and header:
+```
+X-Admin-Auth: <nonce_hex_32>:<mac_hex_64>
+```
+where:
+```
+key = SHA-256(adminPassword_utf8 || nonce_bytes_16)
+msg = METHOD || " " || PATH || "\n" || SHA-256(body)
+mac = HMAC-SHA256(key, msg)
+```
+- `adminPassword_utf8`: UTF-8 bytes of the admin password without a trailing NUL (`0` bytes if empty).
+- `nonce_bytes_16`: raw `16`-byte nonce decoded from `<nonce_hex_32>`.
+- `METHOD || " " || PATH || "\n"`: ASCII uppercase method (`"POST"`), space (`0x20`), request path without query (`"/api/mara"` or `"/api/hmi"`), LF (`0x0A`).
+- `SHA-256(body)`: raw `32`-byte SHA-256 digest of the exact HTTP request body.
+- Missing `X-Admin-Auth` returns `401 Unauthorized`. Malformed header, unknown/expired/reused nonce, or wrong MAC returns `403 Forbidden`. Wrong MACs share the `5`-failure / `10`-s per-IP lockout.
+
+#### Worked Example (`X-Admin-Auth`)
+Suppose `adminPassword = "admin"`, `GET /api/nonce` returned `{"nonce":"00112233445566778899aabbccddeeff"}`, and the client sends `POST /api/mara` with a `12`-byte body `4d5010000100010000009f19` (a `PING` frame with `seqId = 1`):
+1. `nonce_bytes_16` = `00 11 22 33 44 55 66 77 88 99 aa bb cc dd ee ff`
+2. `key = SHA-256("admin" || nonce_bytes_16)` = `4dd02ca6ffe8c7686e6ebd208f3a054f354ab7818a8ffbed71313309a33c622a`
+3. `SHA-256(body)` = `a9dc39e36e5d4cff4bbe837ec1a822abdc42e30587b2aa07907eec317f1dd0a1`
+4. `msg` = `"POST /api/mara\n"` (`15` bytes) `||` `SHA-256(body)` (`32` bytes) = `47` bytes total
+5. `mac = HMAC-SHA256(key, msg)` = `31790e496a6ad89f2171253d3bc5d619b5eb64e2586297d870260beb549a4846`
+6. Header sent:
+   `X-Admin-Auth: 00112233445566778899aabbccddeeff:31790e496a6ad89f2171253d3bc5d619b5eb64e2586297d870260beb549a4846`

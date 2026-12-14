@@ -46,6 +46,10 @@ static uint8_t    g_lwip_appliedMode = 0xFFU;
 static ip4_addr_t g_lwip_appliedIp;
 static ip4_addr_t g_lwip_appliedMask;
 static ip4_addr_t g_lwip_appliedGw;
+static struct netif_ext_callback g_lwip_dnsExtCb;
+#if LWIP_DNS
+static ip_addr_t  g_lwip_dhcpDns[DNS_MAX_SERVERS];
+#endif
 
 static void format_hostnames(const char *p_unitName)
 {
@@ -124,6 +128,89 @@ static void set_static_dns(const ip4_addr_t *p_gw)
 #endif
 }
 
+#if LWIP_DNS
+static bool get_custom_dns(ip_addr_t *p_out)
+{
+  const ProtUnitConfigExt_t *p_ext = PLC_HAL_GetUnitConfigExt();
+  if (p_ext == NULL ||
+      (p_ext->dnsServer[0] | p_ext->dnsServer[1] | p_ext->dnsServer[2] | p_ext->dnsServer[3]) == 0U)
+  {
+    return false;
+  }
+  if (p_out != NULL)
+  {
+    IP_ADDR4(p_out, p_ext->dnsServer[0], p_ext->dnsServer[1], p_ext->dnsServer[2], p_ext->dnsServer[3]);
+  }
+  return true;
+}
+#endif
+
+static void apply_dns(uint8_t mode, const ip4_addr_t *p_gw)
+{
+#if LWIP_DNS
+  ip_addr_t custom;
+  if (get_custom_dns(&custom))
+  {
+    dns_setserver(0U, &custom);
+    dns_setserver(1U, NULL);
+    return;
+  }
+  if (mode == 1U)
+  {
+    set_static_dns(p_gw);
+  }
+  else
+  {
+    for (u8_t i = 0U; i < DNS_MAX_SERVERS; i++)
+    {
+      dns_setserver(i, !ip_addr_isany(&g_lwip_dhcpDns[i]) ? &g_lwip_dhcpDns[i] : NULL);
+    }
+  }
+#else
+  (void)mode;
+  (void)p_gw;
+#endif
+}
+
+static void dns_netif_ext_cb(struct netif *netif, netif_nsc_reason_t reason, const netif_ext_callback_args_t *args)
+{
+  (void)netif;
+  (void)args;
+#if LWIP_DNS
+  if ((reason & (LWIP_NSC_IPV4_SETTINGS_CHANGED | LWIP_NSC_IPV4_ADDRESS_CHANGED | LWIP_NSC_IPV4_GATEWAY_CHANGED)) != 0U &&
+      g_lwip_appliedMode == 0U)
+  {
+    /* Snapshot DHCP-supplied servers so switching dnsServer back to 0.0.0.0 restores them. */
+    for (u8_t i = 0U; i < DNS_MAX_SERVERS; i++)
+    {
+      const ip_addr_t *p_srv = dns_getserver(i);
+      if (p_srv != NULL)
+      {
+        ip_addr_copy(g_lwip_dhcpDns[i], *p_srv);
+      }
+      else
+      {
+        ip_addr_set_zero(&g_lwip_dhcpDns[i]);
+      }
+    }
+    ip_addr_t custom;
+    if (get_custom_dns(&custom))
+    {
+      dns_setserver(0U, &custom);
+      dns_setserver(1U, NULL);
+    }
+  }
+#else
+  (void)reason;
+#endif
+}
+
+static void apply_dns_cb(void *arg)
+{
+  (void)arg;
+  apply_dns(g_lwip_appliedMode, &g_lwip_appliedGw);
+}
+
 static void record_applied(uint8_t mode, const ip4_addr_t *p_ip, const ip4_addr_t *p_mask, const ip4_addr_t *p_gw)
 {
   g_lwip_appliedMode = mode;
@@ -191,10 +278,14 @@ static void apply_unit_config_cb(void *arg)
 #if LWIP_DHCP
     dhcp_stop(netif);
 #endif
+    record_applied(mode, &newIp, &newMask, &newGw);
     netif_set_addr(netif, &newIp, &newMask, &newGw);
     if (mode == 1U)
     {
-      set_static_dns(&newGw);
+#if LWIP_DNS
+      memset(g_lwip_dhcpDns, 0, sizeof(g_lwip_dhcpDns));
+#endif
+      apply_dns(1U, &newGw);
       if (netif_is_up(netif) && netif_is_link_up(netif) && !ip4_addr_isany_val(newIp))
       {
         etharp_gratuitous(netif);
@@ -203,10 +294,10 @@ static void apply_unit_config_cb(void *arg)
 #if LWIP_DHCP
     else
     {
+      apply_dns(0U, &newGw);
       dhcp_start(netif);
     }
 #endif
-    record_applied(mode, &newIp, &newMask, &newGw);
   }
 
   /* An address change alone is announced by mDNS's own netif callback. */
@@ -281,6 +372,7 @@ void MX_LWIP_Init(void)
 
   /* Set the link callback function, this function is called on change of link status*/
   netif_set_link_callback(&gnetif, ethernet_link_status_updated);
+  netif_add_ext_callback(&g_lwip_dnsExtCb, dns_netif_ext_cb);
 
   /* Create the Ethernet link handler thread */
 /* USER CODE BEGIN H7_OS_THREAD_NEW_CMSIS_RTOS_V2 */
@@ -291,18 +383,16 @@ void MX_LWIP_Init(void)
   osThreadNew(ethernet_link_thread, &gnetif, &attributes);
 /* USER CODE END H7_OS_THREAD_NEW_CMSIS_RTOS_V2 */
 
+  uint8_t initMode = (cfg != NULL && cfg->ipMode == 1U) ? 1U : 0U;
+  record_applied(initMode, &ipaddr, &netmask, &gw);
 #if LWIP_DHCP
-  if (cfg == NULL || cfg->ipMode == 0U)
+  if (initMode == 0U)
   {
     /* Start DHCP negotiation for a network interface (IPv4) */
     dhcp_start(&gnetif);
   }
 #endif /* LWIP_DHCP */
-  if (cfg != NULL && cfg->ipMode == 1U)
-  {
-    set_static_dns(&gw);
-  }
-  record_applied((cfg != NULL && cfg->ipMode == 1U) ? 1U : 0U, &ipaddr, &netmask, &gw);
+  apply_dns(initMode, &gw);
 
   UNLOCK_TCPIP_CORE();
 
@@ -314,6 +404,11 @@ void MX_LWIP_Init(void)
 void LWIP_ApplyUnitConfig(void)
 {
   tcpip_callback(apply_unit_config_cb, &gnetif);
+}
+
+void LWIP_ApplyDnsConfig(void)
+{
+  tcpip_callback(apply_dns_cb, &gnetif);
 }
 
 #ifdef USE_OBSOLETE_USER_CODE_SECTION_4
