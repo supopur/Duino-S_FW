@@ -106,6 +106,7 @@ static struct udp_pcb *mdns_pcb;
 NETIF_DECLARE_EXT_CALLBACK(netif_callback)
 #endif
 static mdns_name_result_cb_t mdns_name_result_cb;
+static char s_mdns_active_name[MDNS_LABEL_MAXLEN + 1];
 
 #define NETIF_TO_HOST(netif) (struct mdns_host*)(netif_get_client_data(netif, mdns_netif_client_id))
 
@@ -152,6 +153,12 @@ static mdns_name_result_cb_t mdns_name_result_cb;
 #define MDNS_PROBING_ONGOING      1
 #define MDNS_PROBING_COMPLETE     2
 
+/* RFC 6762 section 8.2 / 9 timing */
+#define MDNS_TIEBREAK_DELAY_MS       1000U
+#define MDNS_CONFLICT_WINDOW_MS     10000U
+#define MDNS_RAPID_CONFLICT_LIMIT      15U
+#define MDNS_RATE_LIMIT_DELAY_MS     5000U
+
 static const char *dnssd_protos[] = {
   "_udp", /* DNSSD_PROTO_UDP */
   "_tcp", /* DNSSD_PROTO_TCP */
@@ -161,8 +168,10 @@ static const char *dnssd_protos[] = {
 struct mdns_service {
   /** TXT record to answer with */
   struct mdns_domain txtdata;
-  /** Name of service, like 'myweb' */
+  /** Active name of service, like 'myweb' or 'myweb-2' */
   char name[MDNS_LABEL_MAXLEN + 1];
+  /** Configured base name of service (without conflict suffix) */
+  char base_name[MDNS_LABEL_MAXLEN + 1];
   /** Type of service, like '_http' */
   char service[MDNS_LABEL_MAXLEN + 1];
   /** Callback function and userdata
@@ -175,16 +184,26 @@ struct mdns_service {
   u16_t proto;
   /** Port of the service */
   u16_t port;
+  /** Conflict suffix counter (0/1 = base_name, >=2 = "<base_name>-<suffix>") */
+  u16_t suffix;
 };
 
 /** Description of a host/netif */
 struct mdns_host {
-  /** Hostname */
+  /** Active hostname (e.g. 'duinos' or 'duinos-2') */
   char name[MDNS_LABEL_MAXLEN + 1];
+  /** Configured base hostname (without conflict suffix) */
+  char base_name[MDNS_LABEL_MAXLEN + 1];
   /** Pointer to services */
   struct mdns_service *services[MDNS_MAX_SERVICES];
   /** TTL in seconds of A/AAAA/PTR replies */
   u32_t dns_ttl;
+  /** Start of 10 s rapid-conflict window (sys_now ms) */
+  u32_t conflict_window_ms;
+  /** Conflict suffix counter (0/1 = base_name, >=2 = "<base_name>-<suffix>") */
+  u16_t suffix;
+  /** Number of conflicts within conflict_window_ms */
+  u8_t rapid_conflicts;
   /** Number of probes sent for the current name */
   u8_t probes_sent;
   /** State in probing sequence */
@@ -217,6 +236,9 @@ struct mdns_packet {
   u16_t answers;
   /** Number of unparsed answers */
   u16_t answers_left;
+  /** Counts from DNS header for distinguishing answer/authority sections */
+  u16_t num_answers;
+  u16_t num_auth;
 };
 
 /** Information about outgoing packet */
@@ -286,6 +308,90 @@ struct mdns_answer {
 
 static err_t mdns_send_outpacket(struct mdns_outpacket *outpkt, u8_t flags);
 static void mdns_probe(void* arg);
+
+static void
+mdns_set_active_name(const char *p_name)
+{
+  size_t len = (p_name != NULL) ? strlen(p_name) : 0U;
+  if (len > MDNS_LABEL_MAXLEN) {
+    len = MDNS_LABEL_MAXLEN;
+  }
+#if !NO_SYS
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+#endif
+  if (len > 0U) {
+    MEMCPY(s_mdns_active_name, p_name, len);
+  }
+  s_mdns_active_name[len] = '\0';
+#if !NO_SYS
+  __set_PRIMASK(primask);
+#endif
+}
+
+size_t
+MDNS_GetActiveName(char *p_buf, size_t bufLen)
+{
+  size_t len;
+  if (p_buf == NULL || bufLen == 0U) {
+    return 0U;
+  }
+#if !NO_SYS
+  uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+#endif
+  len = strlen(s_mdns_active_name);
+  if (len >= bufLen) {
+    len = bufLen - 1U;
+  }
+  if (len > 0U) {
+    MEMCPY(p_buf, s_mdns_active_name, len);
+  }
+  p_buf[len] = '\0';
+#if !NO_SYS
+  __set_PRIMASK(primask);
+#endif
+  return len;
+}
+
+static void
+mdns_format_suffixed_name(char *p_dst, const char *p_base, u16_t suffix)
+{
+  size_t baseLen = strlen(p_base);
+  if (suffix < 2U) {
+    if (baseLen > MDNS_LABEL_MAXLEN) {
+      baseLen = MDNS_LABEL_MAXLEN;
+    }
+    if (baseLen > 0U) {
+      MEMCPY(p_dst, p_base, baseLen);
+    }
+    p_dst[baseLen] = '\0';
+    return;
+  }
+
+  char numBuf[8];
+  char digits[6];
+  size_t d = 0U;
+  size_t numLen = 0U;
+  u16_t v = suffix;
+  do {
+    digits[d++] = (char)('0' + (v % 10U));
+    v /= 10U;
+  } while (v != 0U && d < sizeof(digits));
+  numBuf[numLen++] = '-';
+  while (d > 0U) {
+    numBuf[numLen++] = digits[--d];
+  }
+
+  if (baseLen + numLen > MDNS_LABEL_MAXLEN) {
+    baseLen = MDNS_LABEL_MAXLEN - numLen;
+  }
+  if (baseLen > 0U) {
+    MEMCPY(p_dst, p_base, baseLen);
+  }
+  MEMCPY(p_dst + baseLen, numBuf, numLen);
+  p_dst[baseLen + numLen] = '\0';
+}
 
 static err_t
 mdns_domain_add_label_base(struct mdns_domain *domain, u8_t len)
@@ -1780,30 +1886,379 @@ cleanup:
   }
 }
 
+static int
+mdns_is_own_source(const struct mdns_packet *p_pkt)
+{
+#if LWIP_IPV4
+  if (!IP_IS_V6_VAL(p_pkt->source_addr) &&
+      !ip4_addr_isany_val(*netif_ip4_addr(p_pkt->netif)) &&
+      ip4_addr_cmp(ip_2_ip4(&p_pkt->source_addr), netif_ip4_addr(p_pkt->netif))) {
+    return 1;
+  }
+#endif
+#if LWIP_IPV6
+  if (IP_IS_V6_VAL(p_pkt->source_addr)) {
+    int addrIdx;
+    for (addrIdx = 0; addrIdx < LWIP_IPV6_NUM_ADDRESSES; addrIdx++) {
+      if (ip6_addr_isvalid(netif_ip6_addr_state(p_pkt->netif, addrIdx)) &&
+          ip6_addr_cmp_zoneless(ip_2_ip6(&p_pkt->source_addr), netif_ip6_addr(p_pkt->netif, addrIdx))) {
+        return 1;
+      }
+    }
+  }
+#endif
+  return 0;
+}
+
+static int
+mdns_domain_matches_host(const struct mdns_domain *p_dom, const struct mdns_host *p_mdns)
+{
+  size_t nameLen = strlen(p_mdns->name);
+  size_t localLen = sizeof(TOPDOMAIN_LOCAL) - 1U;
+  size_t expectedLen = 1U + nameLen + 1U + localLen + 1U;
+  size_t off;
+  if (p_dom->length != expectedLen || p_dom->name[0] != (u8_t)nameLen) {
+    return 0;
+  }
+  if (lwip_strnicmp((const char *)&p_dom->name[1], p_mdns->name, nameLen) != 0) {
+    return 0;
+  }
+  off = 1U + nameLen;
+  if (p_dom->name[off] != (u8_t)localLen) {
+    return 0;
+  }
+  if (lwip_strnicmp((const char *)&p_dom->name[off + 1U], TOPDOMAIN_LOCAL, localLen) != 0) {
+    return 0;
+  }
+  return (p_dom->name[off + 1U + localLen] == 0U) ? 1 : 0;
+}
+
+static err_t
+mdns_skip_questions(struct mdns_packet *p_pkt)
+{
+  while (p_pkt->questions_left) {
+    struct mdns_question q;
+    err_t res = mdns_read_question(p_pkt, &q);
+    if (res != ERR_OK) {
+      return res;
+    }
+  }
+  return ERR_OK;
+}
+
+static u8_t
+mdns_answer_conflicts_host(const struct mdns_packet *p_pkt, const struct mdns_answer *p_ans)
+{
+#if LWIP_IPV4
+  if (p_ans->info.type == DNS_RRTYPE_A && !ip4_addr_isany_val(*netif_ip4_addr(p_pkt->netif))) {
+    if (p_ans->rd_length != sizeof(ip4_addr_t) ||
+        pbuf_memcmp(p_pkt->pbuf, p_ans->rd_offset, netif_ip4_addr(p_pkt->netif), sizeof(ip4_addr_t)) != 0) {
+      return 1U;
+    }
+    return 0U;
+  }
+#endif
+#if LWIP_IPV6
+  if (p_ans->info.type == DNS_RRTYPE_AAAA) {
+    int addrIdx;
+    int hasValid = 0;
+    for (addrIdx = 0; addrIdx < LWIP_IPV6_NUM_ADDRESSES; addrIdx++) {
+      if (ip6_addr_isvalid(netif_ip6_addr_state(p_pkt->netif, addrIdx))) {
+        hasValid = 1;
+        if (p_ans->rd_length == sizeof(ip6_addr_p_t) &&
+            pbuf_memcmp(p_pkt->pbuf, p_ans->rd_offset, netif_ip6_addr(p_pkt->netif, addrIdx), sizeof(ip6_addr_p_t)) == 0) {
+          return 0U;
+        }
+      }
+    }
+    return hasValid ? 1U : 0U;
+  }
+#endif
+  return 0U;
+}
+
+static u8_t
+mdns_answer_conflicts_service(const struct mdns_packet *p_pkt, const struct mdns_answer *p_ans,
+                              const struct mdns_host *p_mdns, struct mdns_service *p_service,
+                              struct mdns_domain *p_scratch)
+{
+  if (p_ans->info.type == DNS_RRTYPE_SRV) {
+    u16_t field16;
+    u16_t pos = p_ans->rd_offset;
+    if (pbuf_copy_partial(p_pkt->pbuf, &field16, sizeof(field16), pos) != sizeof(field16) ||
+        lwip_ntohs(field16) != SRV_PRIORITY) {
+      return 1U;
+    }
+    pos += (u16_t)sizeof(field16);
+    if (pbuf_copy_partial(p_pkt->pbuf, &field16, sizeof(field16), pos) != sizeof(field16) ||
+        lwip_ntohs(field16) != SRV_WEIGHT) {
+      return 1U;
+    }
+    pos += (u16_t)sizeof(field16);
+    if (pbuf_copy_partial(p_pkt->pbuf, &field16, sizeof(field16), pos) != sizeof(field16) ||
+        lwip_ntohs(field16) != p_service->port) {
+      return 1U;
+    }
+    pos += (u16_t)sizeof(field16);
+    if (mdns_readname(p_pkt->pbuf, pos, p_scratch) == MDNS_READNAME_ERROR ||
+        !mdns_domain_matches_host(p_scratch, p_mdns)) {
+      return 1U;
+    }
+    return 0U;
+  }
+  if (p_ans->info.type == DNS_RRTYPE_TXT) {
+    mdns_prepare_txtdata(p_service);
+    if (p_ans->rd_length != p_service->txtdata.length ||
+        pbuf_memcmp(p_pkt->pbuf, p_ans->rd_offset, p_service->txtdata.name, p_ans->rd_length) != 0) {
+      return 1U;
+    }
+    return 0U;
+  }
+  return 0U;
+}
+
+static u16_t
+mdns_next_suffix(u16_t cur)
+{
+  u16_t next = (cur < 2U) ? 2U : (u16_t)(cur + 1U);
+  return (next < 2U) ? 2U : next;
+}
+
+static void
+mdns_handle_conflict(struct netif *p_netif, struct mdns_host *p_mdns, u8_t hostConflict, u32_t servConflictMask)
+{
+  u8_t i;
+  u32_t now;
+  u32_t delayMs;
+
+  sys_untimeout(mdns_probe, p_netif);
+
+  if (hostConflict) {
+    p_mdns->suffix = mdns_next_suffix(p_mdns->suffix);
+    mdns_format_suffixed_name(p_mdns->name, p_mdns->base_name, p_mdns->suffix);
+    mdns_set_active_name(p_mdns->name);
+    for (i = 0U; i < MDNS_MAX_SERVICES; i++) {
+      struct mdns_service *p_srv = p_mdns->services[i];
+      if (p_srv != NULL && strcmp(p_srv->base_name, p_mdns->base_name) == 0) {
+        p_srv->suffix = p_mdns->suffix;
+        mdns_format_suffixed_name(p_srv->name, p_srv->base_name, p_srv->suffix);
+      }
+    }
+  }
+
+  for (i = 0U; i < MDNS_MAX_SERVICES; i++) {
+    struct mdns_service *p_srv = p_mdns->services[i];
+    if (p_srv == NULL || (servConflictMask & (1UL << i)) == 0U) {
+      continue;
+    }
+    if (hostConflict && strcmp(p_srv->base_name, p_mdns->base_name) == 0) {
+      continue; /* Already synced above */
+    }
+    p_srv->suffix = mdns_next_suffix(p_srv->suffix);
+    mdns_format_suffixed_name(p_srv->name, p_srv->base_name, p_srv->suffix);
+    if (!hostConflict && strcmp(p_srv->base_name, p_mdns->base_name) == 0) {
+      p_mdns->suffix = p_srv->suffix;
+      mdns_format_suffixed_name(p_mdns->name, p_mdns->base_name, p_mdns->suffix);
+      mdns_set_active_name(p_mdns->name);
+      hostConflict = 1U;
+    }
+  }
+
+  if (mdns_name_result_cb != NULL) {
+    mdns_name_result_cb(p_netif, MDNS_PROBING_CONFLICT);
+  }
+
+  now = sys_now();
+  if (p_mdns->rapid_conflicts == 0U ||
+      (u32_t)(now - p_mdns->conflict_window_ms) > MDNS_CONFLICT_WINDOW_MS) {
+    p_mdns->conflict_window_ms = now;
+    p_mdns->rapid_conflicts = 1U;
+  } else if (p_mdns->rapid_conflicts < 255U) {
+    p_mdns->rapid_conflicts++;
+  }
+
+  delayMs = (p_mdns->rapid_conflicts >= MDNS_RAPID_CONFLICT_LIMIT)
+                ? MDNS_RATE_LIMIT_DELAY_MS
+                : (u32_t)MDNS_INITIAL_PROBE_DELAY_MS;
+  p_mdns->probes_sent = 0U;
+  p_mdns->probing_state = MDNS_PROBING_ONGOING;
+  sys_timeout(delayMs, mdns_probe, p_netif);
+}
+
+static int
+mdns_pbuf_cmp_bytes(struct pbuf *p, u16_t offset, u16_t peerLen, const u8_t *p_ours, u16_t ourLen)
+{
+  u16_t common = (peerLen < ourLen) ? peerLen : ourLen;
+  u16_t idx;
+  for (idx = 0U; idx < common; idx++) {
+    u8_t pb = pbuf_get_at(p, (u16_t)(offset + idx));
+    if (pb != p_ours[idx]) {
+      return (pb > p_ours[idx]) ? 1 : -1;
+    }
+  }
+  if (peerLen != ourLen) {
+    return (peerLen > ourLen) ? 1 : -1;
+  }
+  return 0;
+}
+
+static int
+mdns_cmp_domain_vs_host(const struct mdns_domain *p_peer, const struct mdns_host *p_mdns)
+{
+  /* Compare uncompressed wire labels lexicographically (RFC 6762 section 8.2.1). */
+  u8_t ours[1U + MDNS_LABEL_MAXLEN + 1U + sizeof(TOPDOMAIN_LOCAL)];
+  size_t nameLen = strlen(p_mdns->name);
+  size_t localLen = sizeof(TOPDOMAIN_LOCAL) - 1U;
+  size_t ourLen = 0U;
+  size_t common;
+  size_t i;
+
+  ours[ourLen++] = (u8_t)nameLen;
+  if (nameLen > 0U) {
+    MEMCPY(&ours[ourLen], p_mdns->name, nameLen);
+    ourLen += nameLen;
+  }
+  ours[ourLen++] = (u8_t)localLen;
+  MEMCPY(&ours[ourLen], TOPDOMAIN_LOCAL, localLen);
+  ourLen += localLen;
+  ours[ourLen++] = 0U;
+
+  common = (p_peer->length < ourLen) ? p_peer->length : ourLen;
+  for (i = 0U; i < common; i++) {
+    if (p_peer->name[i] != ours[i]) {
+      return (p_peer->name[i] > ours[i]) ? 1 : -1;
+    }
+  }
+  if (p_peer->length != ourLen) {
+    return (p_peer->length > ourLen) ? 1 : -1;
+  }
+  return 0;
+}
+
 /**
- * Handle response MDNS packet
- * Only prints debug for now. Will need more code to do conflict resolution.
+ * RFC 6762 section 8.2 simultaneous probe tiebreaking.
+ * Called while probing is ongoing (never alongside reply generation).
+ */
+static void
+mdns_handle_probe_tiebreak(struct mdns_packet *p_pkt)
+{
+  struct mdns_host *p_mdns = NETIF_TO_HOST(p_pkt->netif);
+  u16_t n;
+
+  if (p_mdns == NULL || p_mdns->probing_state != MDNS_PROBING_ONGOING ||
+      p_pkt->num_answers != 0U || p_pkt->num_auth == 0U || mdns_is_own_source(p_pkt)) {
+    return;
+  }
+
+  if (mdns_skip_questions(p_pkt) != ERR_OK) {
+    return;
+  }
+
+  for (n = 0U; n < p_pkt->num_auth && p_pkt->answers_left > 0U; n++) {
+    struct mdns_answer ans;
+    struct mdns_domain scratch;
+    u8_t i;
+    int lose = 0;
+
+    if (mdns_read_answer(p_pkt, &ans) != ERR_OK) {
+      return;
+    }
+    if (ans.info.klass != DNS_RRCLASS_IN) {
+      continue;
+    }
+
+    if (mdns_domain_matches_host(&ans.info.domain, p_mdns)) {
+#if LWIP_IPV4
+      if (!ip4_addr_isany_val(*netif_ip4_addr(p_pkt->netif))) {
+        if (ans.info.type == DNS_RRTYPE_A) {
+          if (mdns_pbuf_cmp_bytes(p_pkt->pbuf, ans.rd_offset, ans.rd_length,
+                                  (const u8_t *)netif_ip4_addr(p_pkt->netif), sizeof(ip4_addr_t)) > 0) {
+            lose = 1;
+          }
+        } else if (ans.info.type > DNS_RRTYPE_A) {
+          lose = 1;
+        }
+      }
+#endif
+    }
+
+    for (i = 0U; !lose && i < MDNS_MAX_SERVICES; i++) {
+      struct mdns_service *p_srv = p_mdns->services[i];
+      if (p_srv == NULL) {
+        continue;
+      }
+      if (mdns_build_service_domain(&scratch, p_srv, 1) == ERR_OK &&
+          mdns_domain_eq(&ans.info.domain, &scratch)) {
+        if (ans.info.type == DNS_RRTYPE_SRV) {
+          u16_t srvHdr[3];
+          u16_t peerHdr[3];
+          srvHdr[0] = lwip_htons(SRV_PRIORITY);
+          srvHdr[1] = lwip_htons(SRV_WEIGHT);
+          srvHdr[2] = lwip_htons(p_srv->port);
+          if (ans.rd_length >= sizeof(peerHdr) &&
+              pbuf_copy_partial(p_pkt->pbuf, peerHdr, sizeof(peerHdr), ans.rd_offset) == sizeof(peerHdr)) {
+            int cmp = memcmp(peerHdr, srvHdr, sizeof(peerHdr));
+            if (cmp > 0) {
+              lose = 1;
+            } else if (cmp == 0 &&
+                       mdns_readname(p_pkt->pbuf, (u16_t)(ans.rd_offset + sizeof(peerHdr)), &scratch) != MDNS_READNAME_ERROR &&
+                       mdns_cmp_domain_vs_host(&scratch, p_mdns) > 0) {
+              lose = 1;
+            }
+          }
+        } else if (ans.info.type == DNS_RRTYPE_TXT) {
+          mdns_prepare_txtdata(p_srv);
+          if (mdns_pbuf_cmp_bytes(p_pkt->pbuf, ans.rd_offset, ans.rd_length,
+                                  p_srv->txtdata.name, p_srv->txtdata.length) > 0) {
+            lose = 1;
+          }
+        }
+      }
+    }
+
+    if (lose) {
+      LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Lost probe tiebreak, deferring 1 s\n"));
+      sys_untimeout(mdns_probe, p_pkt->netif);
+      p_mdns->probes_sent = 0U;
+      sys_timeout(MDNS_TIEBREAK_DELAY_MS, mdns_probe, p_pkt->netif);
+      return;
+    }
+  }
+}
+
+/**
+ * Handle response MDNS packet (RFC 6762 probing and post-announce conflict resolution).
  */
 static void
 mdns_handle_response(struct mdns_packet *pkt)
 {
-  struct mdns_host* mdns = NETIF_TO_HOST(pkt->netif);
+  struct mdns_host *mdns = NETIF_TO_HOST(pkt->netif);
+  u8_t host_conflict = 0U;
+  u32_t service_conflict_mask = 0U;
+
+  if (mdns == NULL || mdns->probing_state == MDNS_PROBING_NOT_STARTED) {
+    return;
+  }
+  /*"Apparently conflicting Multicast DNS responses received *before* the first probe packet is sent MUST
+    be silently ignored" so drop answer if we haven't started probing yet*/
+  if (mdns->probing_state == MDNS_PROBING_ONGOING && mdns->probes_sent == 0U) {
+    return;
+  }
+  if (mdns_is_own_source(pkt)) {
+    return;
+  }
 
   /* Ignore all questions */
-  while (pkt->questions_left) {
-    struct mdns_question q;
-    err_t res;
-
-    res = mdns_read_question(pkt, &q);
-    if (res != ERR_OK) {
-      LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Failed to parse question, skipping response packet\n"));
-      return;
-    }
+  if (mdns_skip_questions(pkt) != ERR_OK) {
+    LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Failed to parse question, skipping response packet\n"));
+    return;
   }
 
   while (pkt->answers_left) {
     struct mdns_answer ans;
+    struct mdns_domain domain;
     err_t res;
+    u8_t i;
 
     res = mdns_read_answer(pkt, &ans);
     if (res != ERR_OK) {
@@ -1815,38 +2270,36 @@ mdns_handle_response(struct mdns_packet *pkt)
     mdns_domain_debug_print(&ans.info.domain);
     LWIP_DEBUGF(MDNS_DEBUG, (" type %d class %d\n", ans.info.type, ans.info.klass));
 
-    /*"Apparently conflicting Multicast DNS responses received *before* the first probe packet is sent MUST
-      be silently ignored" so drop answer if we haven't started probing yet*/
-    if ((mdns->probing_state == MDNS_PROBING_ONGOING) && (mdns->probes_sent > 0)) {
-      struct mdns_domain domain;
-      u8_t i;
-      u8_t conflict = 0;
+    if (ans.ttl == 0U || ans.info.klass != DNS_RRCLASS_IN) {
+      continue;
+    }
 
-      res = mdns_build_host_domain(&domain, mdns);
-      if (res == ERR_OK && mdns_domain_eq(&ans.info.domain, &domain)) {
-        LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Probe response matches host domain!"));
-        conflict = 1;
+    if (mdns_domain_matches_host(&ans.info.domain, mdns)) {
+      if (mdns->probing_state == MDNS_PROBING_ONGOING ||
+          mdns_answer_conflicts_host(pkt, &ans)) {
+        LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Response conflicts with host domain!\n"));
+        host_conflict = 1U;
       }
+    }
 
-      for (i = 0; i < MDNS_MAX_SERVICES; i++) {
-        struct mdns_service* service = mdns->services[i];
-        if (!service) {
-          continue;
-        }
-        res = mdns_build_service_domain(&domain, service, 1);
-        if ((res == ERR_OK) && mdns_domain_eq(&ans.info.domain, &domain)) {
-          LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Probe response matches service domain!"));
-          conflict = 1;
-        }
+    for (i = 0U; i < MDNS_MAX_SERVICES; i++) {
+      struct mdns_service *service = mdns->services[i];
+      if (!service) {
+        continue;
       }
-
-      if (conflict != 0) {
-        sys_untimeout(mdns_probe, pkt->netif);
-        if (mdns_name_result_cb != NULL) {
-          mdns_name_result_cb(pkt->netif, MDNS_PROBING_CONFLICT);
+      res = mdns_build_service_domain(&domain, service, 1);
+      if ((res == ERR_OK) && mdns_domain_eq(&ans.info.domain, &domain)) {
+        if (mdns->probing_state == MDNS_PROBING_ONGOING ||
+            mdns_answer_conflicts_service(pkt, &ans, mdns, service, &domain)) {
+          LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Response conflicts with service domain!\n"));
+          service_conflict_mask |= (1UL << i);
         }
       }
     }
+  }
+
+  if (host_conflict || service_conflict_mask != 0U) {
+    mdns_handle_conflict(pkt->netif, mdns, host_conflict, service_conflict_mask);
   }
 }
 
@@ -1862,12 +2315,15 @@ mdns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr,
   struct netif *recv_netif = ip_current_input_netif();
   u16_t offset = 0;
 
+  struct mdns_host *recv_mdns;
+
   LWIP_UNUSED_ARG(arg);
   LWIP_UNUSED_ARG(pcb);
 
   LWIP_DEBUGF(MDNS_DEBUG, ("MDNS: Received IPv%d MDNS packet, len %d\n", IP_IS_V6(addr) ? 6 : 4, p->tot_len));
 
-  if (NETIF_TO_HOST(recv_netif) == NULL) {
+  recv_mdns = NETIF_TO_HOST(recv_netif);
+  if (recv_mdns == NULL) {
     /* From netif not configured for MDNS */
     goto dealloc;
   }
@@ -1891,7 +2347,9 @@ mdns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr,
   packet.parse_offset = offset;
   packet.tx_id = lwip_ntohs(hdr.id);
   packet.questions = packet.questions_left = lwip_ntohs(hdr.numquestions);
-  packet.answers = packet.answers_left = lwip_ntohs(hdr.numanswers) + lwip_ntohs(hdr.numauthrr) + lwip_ntohs(hdr.numextrarr);
+  packet.num_answers = lwip_ntohs(hdr.numanswers);
+  packet.num_auth = lwip_ntohs(hdr.numauthrr);
+  packet.answers = packet.answers_left = packet.num_answers + packet.num_auth + lwip_ntohs(hdr.numextrarr);
 
 #if LWIP_IPV6
   if (IP_IS_V6(ip_current_dest_addr())) {
@@ -1911,8 +2369,10 @@ mdns_recv(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr,
 
   if (hdr.flags1 & DNS_FLAG1_RESPONSE) {
     mdns_handle_response(&packet);
-  } else {
+  } else if (recv_mdns->probing_state == MDNS_PROBING_COMPLETE) {
     mdns_handle_question(&packet);
+  } else {
+    mdns_handle_probe_tiebreak(&packet);
   }
 
 dealloc:
@@ -2077,10 +2537,13 @@ mdns_resp_add_netif(struct netif *netif, const char *hostname, u32_t dns_ttl)
 
   netif_set_client_data(netif, mdns_netif_client_id, mdns);
 
-  MEMCPY(&mdns->name, hostname, LWIP_MIN(MDNS_LABEL_MAXLEN, strlen(hostname)));
+  MEMCPY(&mdns->base_name, hostname, LWIP_MIN(MDNS_LABEL_MAXLEN, strlen(hostname)));
+  MEMCPY(&mdns->name, mdns->base_name, sizeof(mdns->name));
+  mdns->suffix = 0U;
   mdns->dns_ttl = dns_ttl;
   mdns->probes_sent = 0;
   mdns->probing_state = MDNS_PROBING_NOT_STARTED;
+  mdns_set_active_name(mdns->name);
 
   /* Join multicast groups */
 #if LWIP_IPV4
@@ -2145,6 +2608,7 @@ mdns_resp_remove_netif(struct netif *netif)
 
   mem_free(mdns);
   netif_set_client_data(netif, mdns_netif_client_id, NULL);
+  mdns_set_active_name("");
   return ERR_OK;
 }
 
@@ -2170,8 +2634,11 @@ mdns_resp_rename_netif(struct netif *netif, const char *hostname)
   mdns = NETIF_TO_HOST(netif);
   LWIP_ERROR("mdns_resp_rename_netif: Not an mdns netif", (mdns != NULL), return ERR_VAL);
 
-  MEMCPY(&mdns->name, hostname, LWIP_MIN(MDNS_LABEL_MAXLEN, len));
-  mdns->name[len] = '\0'; /* null termination in case new name is shorter than previous */
+  MEMCPY(&mdns->base_name, hostname, LWIP_MIN(MDNS_LABEL_MAXLEN, len));
+  mdns->base_name[len] = '\0'; /* null termination in case new name is shorter than previous */
+  MEMCPY(&mdns->name, mdns->base_name, sizeof(mdns->name));
+  mdns->suffix = 0U;
+  mdns_set_active_name(mdns->name);
 
   mdns_resp_restart(netif);
 
@@ -2221,7 +2688,12 @@ mdns_resp_add_service(struct netif *netif, const char *name, const char *service
   srv = (struct mdns_service *)mem_calloc(1, sizeof(struct mdns_service));
   LWIP_ERROR("mdns_resp_add_service: Alloc failed", (srv != NULL), return ERR_MEM);
 
-  MEMCPY(&srv->name, name, LWIP_MIN(MDNS_LABEL_MAXLEN, strlen(name)));
+  MEMCPY(&srv->base_name, name, LWIP_MIN(MDNS_LABEL_MAXLEN, strlen(name)));
+  srv->suffix = 0U;
+  if (mdns->suffix >= 2U && strcmp(srv->base_name, mdns->base_name) == 0) {
+    srv->suffix = mdns->suffix;
+  }
+  mdns_format_suffixed_name(srv->name, srv->base_name, srv->suffix);
   MEMCPY(&srv->service, service, LWIP_MIN(MDNS_LABEL_MAXLEN, strlen(service)));
   srv->txt_fn = txt_fn;
   srv->txt_userdata = txt_data;
@@ -2286,8 +2758,10 @@ mdns_resp_rename_service(struct netif *netif, s8_t slot, const char *name)
 
   srv = mdns->services[slot];
 
-  MEMCPY(&srv->name, name, LWIP_MIN(MDNS_LABEL_MAXLEN, len));
-  srv->name[len] = '\0'; /* null termination in case new name is shorter than previous */
+  MEMCPY(&srv->base_name, name, LWIP_MIN(MDNS_LABEL_MAXLEN, len));
+  srv->base_name[len] = '\0'; /* null termination in case new name is shorter than previous */
+  srv->suffix = 0U;
+  MEMCPY(&srv->name, srv->base_name, sizeof(srv->name));
 
   mdns_resp_restart(netif);
 

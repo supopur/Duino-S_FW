@@ -13,12 +13,16 @@
  * Two failure modes are told apart:
  *  - nothing at all received since link-up: our receiver is dead (any real LAN carries ARP/mDNS
  *    broadcasts within seconds). Reset the PHY after ETH_WD_FIRST_DEADLINE_MS, the first
- *    ETH_WD_RXDEAD_FAST times in a row; after that the deadline doubles (capped), because a
- *    receiver that stays dead through that many resets has another cause (switch port shut by
- *    flap protection, cable) and resetting every few seconds only adds link flaps.
- *  - frames arrive but no reply to our probes: our transmit side may be dead, or the gateway may
- *    simply be switched off. Reset with a doubling back-off (capped), so a missing gateway costs
- *    a short outage every ETH_WD_MAX_DEADLINE_MS instead of making the PLC unreachable.
+ *    ETH_WD_RXDEAD_FAST times in a row; after that the deadline doubles up to
+ *    ETH_WD_MAX_DEADLINE_MS, because a receiver that stays dead through that many resets has
+ *    another cause (switch port shut by flap protection, cable) and resetting every few seconds
+ *    only adds link flaps.
+ *  - frames arrive but no reply to our probes: the receiver works, so either our transmit side
+ *    locked up or the gateway is simply absent (e.g. default 192.168.1.1 on an isolated LAN).
+ *    Reset with a doubling back-off (3, 6, 12, 24, 48 s), then one final rare reset after
+ *    ETH_WD_RXALIVE_MAX_DEADLINE_MS (10 minutes), and stop after ETH_WD_RXALIVE_MAX_ATTEMPTS
+ *    until the link state changes (cable pull / re-plug) or real traffic proves the transmit side.
+ *    ARP probes continue while unproven so a returning gateway is detected immediately.
  *
  * A PHY can also get stuck reporting no link at all while the cable is plugged in. A link that
  * stays down for ETH_WD_DOWN_RESET_MS gets a PHY reset, repeated at that interval; with the cable
@@ -38,11 +42,13 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 
-#define ETH_WD_FIRST_DEADLINE_MS   3000U   /* PHY reset when unproven this long after link-up */
-#define ETH_WD_MAX_DEADLINE_MS    30000U   /* RX-alive failures: deadline doubles up to this */
-#define ETH_WD_REPLUG_MS          10000U   /* link down longer than this after our reset = re-plug */
-#define ETH_WD_DOWN_RESET_MS      10000U   /* link down this long: reset the PHY (and again after) */
-#define ETH_WD_RXDEAD_FAST           20U   /* receiver-dead resets in a row before backing off */
+#define ETH_WD_FIRST_DEADLINE_MS         3000U   /* PHY reset when unproven this long after link-up */
+#define ETH_WD_MAX_DEADLINE_MS          30000U   /* RX-dead backoff cap after ETH_WD_RXDEAD_FAST */
+#define ETH_WD_RXALIVE_MAX_DEADLINE_MS 600000U   /* RX-alive backoff cap: max one reset per 10 min */
+#define ETH_WD_RXALIVE_MAX_ATTEMPTS         6U   /* RX-alive reset attempts before stopping */
+#define ETH_WD_REPLUG_MS                10000U   /* link down longer than this after our reset = re-plug */
+#define ETH_WD_DOWN_RESET_MS            10000U   /* link down this long: reset the PHY (and again after) */
+#define ETH_WD_RXDEAD_FAST                 20U   /* receiver-dead resets in a row before backing off */
 
 typedef enum {
     ETH_WD_ACT_NONE      = 0,
@@ -59,6 +65,7 @@ typedef struct {
     bool     linkUp;
     bool     proven;           /* two-way traffic seen since this link-up */
     bool     resetPending;     /* we reset the PHY; the next link-down is ours */
+    bool     rxSeen;           /* at least one frame arrived since this link-up */
     uint8_t  probes;           /* ARP probes sent since link-up */
     uint8_t  attempt;          /* RX-alive PHY resets since the link was last proven/re-plugged */
     uint8_t  rxDeadStreak;     /* receiver-dead PHY resets since then */
@@ -66,7 +73,7 @@ typedef struct {
     uint32_t linkDownMs;       /* start of the current link-down period */
     uint32_t lastDownResetMs;  /* last PHY reset issued while the link was down */
     bool     downSeen;         /* linkDownMs is valid (set on the first down poll) */
-    uint32_t nextProbeMs;      /* elapsed-since-link-up of the next probe */
+    uint32_t nextProbeMs;      /* monotonic timestamp of the next ARP probe */
     uint32_t rxAtLinkUp;
     uint32_t proofAtLinkUp;
     uint32_t unicastAtLinkUp;

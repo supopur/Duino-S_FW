@@ -40,6 +40,7 @@
 
 #include "lwip/apps/mdns_opts.h"
 #include "lwip/netif.h"
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,6 +86,10 @@ err_t mdns_resp_add_service_txtitem(struct mdns_service *service, const char *tx
 
 void mdns_resp_restart(struct netif *netif);
 void mdns_resp_announce(struct netif *netif);
+
+/** Copy the active mDNS hostname (without ".local") into p_buf (NUL-terminated when bufLen > 0).
+ * Safe to call from any thread; returns the number of characters written (excluding NUL). */
+size_t MDNS_GetActiveName(char *p_buf, size_t bufLen);
 
 /**
  * @ingroup mdns
