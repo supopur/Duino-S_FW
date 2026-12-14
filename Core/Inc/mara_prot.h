@@ -32,6 +32,12 @@ extern "C" {
 #define PROT_MAX_PASSWORD_BYTES    32U
 #define PROT_UNIT_CONFIG_BYTES     84U
 #define PROT_MAX_MODBUS_MAP_ENTRIES 64U
+#define PROT_UNIT_PASSWORD_BYTES   10U    /* UNIT_CONFIG_SET password field, bytes 38..47 */
+#define PROT_RX_GAP_TIMEOUT_MS     500U   /* a partial frame idle this long is dropped */
+#define PROT_UPLOAD_IDLE_MS        10000U /* an upload with no chunk this long is aborted */
+#define PROT_AUTH_MAX_FAILS        5U     /* failed AUTH_VERIFYs before the lockout */
+#define PROT_AUTH_LOCKOUT_MS       1000U
+#define PROT_ONEWIRE_PIN_BUSY      0xFFU  /* onewire_scan result: pin in use, refused */
 
 #define PROT_MQTT_HOST_BYTES        48U
 #define PROT_MQTT_CLIENT_ID_BYTES   24U
@@ -211,8 +217,9 @@ typedef struct {
     bool                (*storage_read)(uint32_t offset, uint8_t *p_buf, uint16_t lenBytes);
     int64_t             (*rtc_get)(void);
     bool                (*rtc_set)(int64_t unixSec);
+    // Returns the sensor count, or PROT_ONEWIRE_PIN_BUSY if the program uses the pin otherwise.
     uint8_t             (*onewire_scan)(uint8_t dioPin, uint8_t *p_outRoms8, uint8_t maxSensors);
-    void                (*enter_dfu)(void);
+    void                (*enter_dfu)(void);   /* NULL: DFU refused on this transport */
     uint32_t            (*rng_next)(void);
     const char         *p_password;
     void                (*unit_config_saved)(const ProtUnitConfig_t *p_cfg, const char *p_password);
@@ -234,19 +241,27 @@ typedef struct {
     ProtRxState_t   rxState;
     uint16_t        rxPos;
     uint16_t        rxExpectedPayload;
+    uint32_t        rxLastByteMs;
     uint8_t         rxBuf[PROT_MAX_FRAME_BYTES];
     uint8_t         txBuf[PROT_MAX_FRAME_BYTES];
     uint32_t        uploadTotalBytes;
     uint32_t        uploadExpectedCrc32;
     uint32_t        uploadNextOffset;
     bool            uploadActive;
+    uint32_t        uploadLastMs;
     uint16_t        watchCount;
     uint16_t        watchEpoch;
+    uint16_t        watchCursor;
     uint16_t        watchSlots[PROT_MAX_WATCH_SLOTS];
     uint8_t         watchLastRaw[PROT_MAX_WATCH_SLOTS][VM_MAX_SLOT_BYTES];
+    uint8_t         watchOwed[PROT_MAX_WATCH_SLOTS / 8U];   /* resend even if unchanged */
     bool            authRequired;
     bool            authValid;
+    bool            authChallengeValid;
     bool            replyEncrypted;
+    bool            replySuppressed;
+    uint8_t         authFailCount;
+    uint32_t        authLockUntilMs;
     uint8_t         authChallenge[PROT_AUTH_CHALLENGE_BYTES];
     uint8_t         sessionKey[PROT_AUTH_KEY_BYTES];
     char            password[PROT_MAX_PASSWORD_BYTES + 1U];
@@ -255,6 +270,17 @@ typedef struct {
 
 // Initialize MaraProt server instance bound to a MaraVM and transport callbacks.
 bool PROT_Init(ProtInstance_t *p_prot, VmInstance_t *p_vm, const ProtTransport_t *p_transport);
+
+// Start a new session on a stream transport (new TCP client, client gone): drops a partial
+// frame, logs out, clears the watch list and aborts an upload in progress.
+void PROT_ResetSession(ProtInstance_t *p_prot);
+
+// Log out (the password changed on another transport). The next protected request needs
+// AUTH_CHALLENGE + AUTH_VERIFY again.
+void PROT_Logout(ProtInstance_t *p_prot);
+
+// Periodic housekeeping: aborts an upload that has had no chunk for PROT_UPLOAD_IDLE_MS.
+void PROT_Poll(ProtInstance_t *p_prot);
 
 // Feed a single received byte into the framing state machine.
 // Automatically dispatches complete, CRC-verified frames.

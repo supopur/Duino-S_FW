@@ -1,6 +1,6 @@
 # MaraProt v1 Protocol Specification
 
-MaraProt v1 is the binary request/response protocol used by **Duino - S** (`F407PLC`) over **USB CDC**, **Ethernet TCP/IP** (port `5020`), and **RS-485**. All multi-byte integers are **little-endian**.
+MaraProt v1 is the binary request/response protocol used by **Duino - S** (`F407PLC`) over **USB CDC**, **Ethernet TCP/IP** (port `5020`), **RS-485**, and a restricted subset over **HTTP** (Web HMI, see section 6). All multi-byte integers are **little-endian**.
 
 Reference implementation:
 - `Core/Inc/mara_prot.h`
@@ -18,8 +18,8 @@ Maximum frame size: `532` bytes (`10`-byte header + `520`-byte payload + `2`-byt
 | --- | --- | --- | --- |
 | `0` | 1 | `magic0` | `0x4D` (`'M'`) |
 | `1` | 1 | `magic1` | `0x50` (`'P'`) |
-| `2` | 1 | `verFlags` | High nibble: protocol version `0x10` (v1). Low nibble flags: `0x01` = Response (`PROT_FLAG_RESPONSE`), `0x02` = Error (`PROT_FLAG_ERROR`). |
-| `3` | 1 | `stationId` | Station address (`0x00` = P2P, `0xFF` = Broadcast, `1..254` = RS-485 unit ID). |
+| `2` | 1 | `verFlags` | High nibble: protocol version `0x10` (v1). Low nibble flags: `0x01` = Response (`PROT_FLAG_RESPONSE`), `0x02` = Error (`PROT_FLAG_ERROR`), `0x04` = Encrypted payload (`PROT_FLAG_ENCRYPTED`, section 5). |
+| `3` | 1 | `stationId` | Station address (`0x00` = P2P, `0xFF` = Broadcast, `1..247` = RS-485 unit ID). |
 | `4` | 2 | `seqId` | Request sequence ID (`uint16_t`), echoed in response. |
 | `6` | 1 | `opcode` | Command opcode (`ProtOpcode_t`). |
 | `7` | 1 | `status` | Request: `0x00`. Response: `ProtStatus_t`. |
@@ -29,7 +29,22 @@ Maximum frame size: `532` bytes (`10`-byte header + `520`-byte payload + `2`-byt
 
 ### Station ID Filtering
 - On `PROT_TRANSPORT_RS485`: frames are processed only if `stationId == 0x00` (`PROT_STATION_P2P`), `stationId == 0xFF` (`PROT_STATION_BROADCAST`), or `stationId == transport.stationId`. Other frames are silently ignored.
-- On `PROT_TRANSPORT_USB_CDC` and `PROT_TRANSPORT_TCP_IP` (point-to-point): any `stationId` is accepted.
+  - `0xFF` (broadcast): every station executes the request and **none replies**, so the replies cannot collide.
+  - `0x00` (point to point): executed and answered. Use it only with a single slave on the bus.
+- On `PROT_TRANSPORT_USB_CDC` and `PROT_TRANSPORT_TCP_IP` (point-to-point): any `stationId` is accepted and answered.
+- The unit's own station ID is `1..247`. `UNIT_CONFIG_SET` maps `0` and `248..255` to `1`.
+
+### Frame Validation
+Checks run in this order; a frame that fails one is not executed.
+1. Station filter (RS-485 only, above).
+2. CRC-16. On USB and TCP a mismatch is answered with `PROT_STATUS_ERR_CRC` (using the received `seqId` and `opcode`). On RS-485 it is dropped silently, because a corrupt frame may have been addressed to another station.
+3. Frames with `PROT_FLAG_RESPONSE` set are dropped silently on every transport (a reply from another station, or an echo, is never executed as a request).
+4. Protocol version: a high nibble other than `0x10` is answered with `PROT_STATUS_ERR_PARAM` on USB and TCP and dropped silently on RS-485.
+5. Encryption and login (section 5).
+
+### Receive Timing
+- The parser resynchronises on `magic0 magic1`. A frame whose bytes stop arriving for `500` ms (`PROT_RX_GAP_TIMEOUT_MS`) is dropped, so a lost byte or a vanished client cannot swallow the following frames.
+- The PLC answers one request at a time. Hosts should wait for each response (or its timeout) before sending the next request.
 
 ---
 
@@ -44,6 +59,9 @@ Maximum frame size: `532` bytes (`10`-byte header + `520`-byte payload + `2`-byt
 | `0x04` | `PROT_STATUS_ERR_BUSY` | Target busy. |
 | `0x05` | `PROT_STATUS_ERR_STATE` | Invalid VM or upload state for the requested operation. |
 | `0x06` | `PROT_STATUS_ERR_STORAGE` | EEPROM/storage write failure. |
+| `0x07` | `PROT_STATUS_ERR_AUTH` | Login required, wrong proof, or no challenge outstanding (section 5). |
+
+`PROT_STATUS_ERR_BUSY` is returned by `VM_UPLOAD_BEGIN` while another transport is uploading, by `ONEWIRE_SCAN` for a pin the program uses, and by `AUTH_VERIFY` during the failed-login lockout.
 
 ---
 
@@ -52,21 +70,30 @@ Maximum frame size: `532` bytes (`10`-byte header + `520`-byte payload + `2`-byt
 | Value | Name | Notes |
 | --- | --- | --- |
 | `0` | `PROT_TRANSPORT_USB_CDC` | USB Virtual COM port. |
-| `1` | `PROT_TRANSPORT_TCP_IP` | Ethernet TCP server on port `5020` (10BASE-T, DHCP enabled by default). |
-| `2` | `PROT_TRANSPORT_RS485` | Multidrop RS-485 serial bus. |
+| `1` | `PROT_TRANSPORT_TCP_IP` | Ethernet TCP server on port `5020` (10BASE-T). Default address: static `192.168.1.77`, mask `255.255.255.0`, gateway `192.168.1.1`; DHCP is selectable with `UNIT_CONFIG_SET`. Also reported by the HTTP transport. |
+| `2` | `PROT_TRANSPORT_RS485` | Multidrop RS-485 serial bus. Default `115200` baud. |
+
+USB CDC and Ethernet are mutually exclusive: the unit boots in one of the two modes (`UNIT_CONFIG_GET` byte `83` bit `1`).
+
+### Sessions
+Login state (section 5), the watch list and an upload in progress belong to a session:
+- **TCP:** one client at a time. A new connection replaces the current one. Every accepted or closed connection ends the session: the next client starts logged out, with an empty watch list and an empty parser, and an upload in progress is aborted.
+- **USB:** one session from power-up. It ends only when the password changes or the unit restarts.
+- **RS-485:** one session per bus. The unit cannot tell masters apart: once a master has logged in, every master on the bus is treated as logged in.
+- **HTTP:** no MaraProt session (section 6).
 
 ---
 
 ## 4. Opcodes (`ProtOpcode_t`)
 
-### `0x01` — `PROT_OP_PING`
+### `0x01`: `PROT_OP_PING`
 Connectivity and uptime check.
 - **Request:** Optional `uint32_t echoVal` (4 bytes; defaults to `0` if omitted).
 - **Response (`8` bytes):**
   - `[0..3]` `uint32_t echoVal`
   - `[4..7]` `uint32_t uptime_ms`
 
-### `0x02` — `PROT_OP_GET_INFO`
+### `0x02`: `PROT_OP_GET_INFO`
 Query device identity, transport MTU, and loaded program metadata.
 - **Request:** Empty (`0` bytes).
 - **Response (`44` bytes):**
@@ -80,7 +107,20 @@ Query device identity, transport MTU, and loaded program metadata.
   - `[16..19]` `uint32_t projectHash` (`0` if no valid image)
   - `[20..43]` `char[24]` null-terminated model name (`"Duino - S"`)
 
-### `0x10` — `PROT_OP_VM_STATUS`
+### `0x03`: `PROT_OP_AUTH_CHALLENGE`
+Start a login. Allowed without login. See section 5.
+- **Request:** Empty (`0` bytes).
+- **Response (`17` bytes):**
+  - `[0]` `uint8_t authRequired` (`1` = a password is set, `0` = no password)
+  - `[1..16]` `uint8_t[16]` challenge (random)
+
+### `0x04`: `PROT_OP_AUTH_VERIFY`
+Finish a login. Allowed without login. See section 5.
+- **Request (`32` bytes):** `[0..31]` proof = `SHA-256(SHA-256(password || challenge) || challenge)`
+- **Response (`1` byte):** `[0]` `1`.
+- Errors: `ERR_AUTH` for a wrong proof or when no challenge is outstanding, `ERR_BUSY` during the lockout, `ERR_PARAM` for a payload under `32` bytes. With no password set the request always succeeds.
+
+### `0x10`: `PROT_OP_VM_STATUS`
 Query VM runtime state, E-STOP status, scan counters, and fault info.
 - **Request:** Empty (`0` bytes).
 - **Response (`32` bytes):**
@@ -92,45 +132,51 @@ Query VM runtime state, E-STOP status, scan counters, and fault info.
   - `[28..29]` `uint16_t lastFaultCode`
   - `[30..31]` `uint16_t lastFaultPc`
 
-### `0x11` — `PROT_OP_VM_CONTROL`
+### `0x11`: `PROT_OP_VM_CONTROL`
 Control VM execution or clear E-STOP/faults.
 - **Request (`1` byte):**
   - `[0]` `uint8_t action`:
     - `0` (`PROT_CTRL_STOP`): Stop and reset VM
     - `1` (`PROT_CTRL_START`): Start VM
     - `2` (`PROT_CTRL_PAUSE`): Pause VM
+    - `4` (`PROT_CTRL_ESTOP_TRIP`): Trip a software E-STOP (`estopMask` bit `15`); a running VM goes to `ESTOP`
     - `5` (`PROT_CTRL_ESTOP_RESET`): Clear E-STOP flags
     - `6` (`PROT_CTRL_CLEAR_FAULT`): Clear last fault code and set state to stopped
 - **Response (`2` bytes):**
-  - `[0]` `uint8_t runState`
+  - `[0]` `uint8_t runState` (`0` stopped, `1` running, `2` paused, `3` fault, `4` E-STOP)
   - `[1]` `uint8_t estopActive`
+- `PROT_STATUS_ERR_STATE` if the VM refused the state change (for example START with no valid program). Unknown actions return `PROT_STATUS_ERR_PARAM`.
 
-### `0x20` — `PROT_OP_VM_UPLOAD_BEGIN`
+### `0x20`: `PROT_OP_VM_UPLOAD_BEGIN`
 Begin uploading an `MFLW` bytecode image (stops VM and clears current valid-image flag).
 - **Request (`8` bytes):**
   - `[0..3]` `uint32_t totalBytes` (`VM_HEADER_SIZE_BYTES .. VM_MAX_IMAGE_BYTES`)
   - `[4..7]` `uint32_t expectedCrc32` (CRC-32 over full image)
 - **Response (`2` bytes):**
   - `[0..1]` `uint16_t maxChunkBytes` (`maxMtuBytes - 4`)
+- `PROT_STATUS_ERR_BUSY` while another transport has an upload in progress (all transports share one image buffer). The same transport may restart its own upload.
+- An upload that receives no `UPLOAD_BEGIN` or `UPLOAD_CHUNK` for `10` s (`PROT_UPLOAD_IDLE_MS`), or whose TCP connection closes, is aborted: the VM stays `STOPPED` with no valid program until a complete upload commits. The program stored in EEPROM is overwritten chunk by chunk, so after an aborted upload the unit also boots with no program.
 
-### `0x21` — `PROT_OP_VM_UPLOAD_CHUNK`
+### `0x21`: `PROT_OP_VM_UPLOAD_CHUNK`
 Write sequential bytecode chunk (idempotent retry supported if `offset < uploadNextOffset`).
 - **Request (`4 + N` bytes):**
   - `[0..3]` `uint32_t offset`
   - `[4..4+N-1]` `uint8_t[N]` chunk bytes
 - **Response (`4` bytes):**
   - `[0..3]` `uint32_t nextOffset`
+- `PROT_STATUS_ERR_STATE` with no upload in progress or a payload under `5` bytes; `PROT_STATUS_ERR_PARAM` if `offset > nextOffset` or the chunk runs past `totalBytes`; `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed.
 
-### `0x22` — `PROT_OP_VM_UPLOAD_COMMIT`
+### `0x22`: `PROT_OP_VM_UPLOAD_COMMIT`
 Verify full image CRC-32, validate `MFLW` header/image, and optionally start VM.
 - **Request (`0` or `1` byte):**
   - `[0]` (optional) `uint8_t autoStart` (`!= 0` starts VM immediately)
 - **Response (`5` bytes):**
   - `[0..3]` `uint32_t payloadCrc32`
   - `[4]` `uint8_t runState`
+- `PROT_STATUS_ERR_STATE` if not all bytes arrived, `PROT_STATUS_ERR_CRC` if the image CRC-32 does not match, `PROT_STATUS_ERR_PARAM` for any `MFLW` header or payload error. The upload ends in every case.
 
-### `0x30` — `PROT_OP_WATCH_SUBSCRIBE`
-Configure slot watch list (up to `512` slots, `PROT_MAX_WATCH_SLOTS`).
+### `0x30`: `PROT_OP_WATCH_SUBSCRIBE`
+Configure slot watch list (up to `256` slots in total, `PROT_MAX_WATCH_SLOTS`; send more than `250` in several frames with `mode = 1`).
 - **Request (`3 + 2 * count` bytes):**
   - `[0]` `uint8_t mode`: `0` = replace list, `1` = append to existing list
   - `[1..2]` `uint16_t count`
@@ -138,11 +184,14 @@ Configure slot watch list (up to `512` slots, `PROT_MAX_WATCH_SLOTS`).
 - **Response (`4` bytes):**
   - `[0..1]` `uint16_t totalWatchCount`
   - `[2..3]` `uint16_t watchEpoch` (`1`)
+- `PROT_STATUS_ERR_PARAM` if the list would exceed `256` slots or the payload is short.
 
-### `0x31` — `PROT_OP_WATCH_POLL`
-Poll changed (or all, if `ackEpoch == 0` or `ackEpoch != currentEpoch`) subscribed slots.
-- **Request (`0` or `2` bytes):**
-  - `[0..1]` (optional) `uint16_t ackEpoch` (`0` forces full snapshot)
+### `0x31`: `PROT_OP_WATCH_POLL`
+Poll subscribed slots that changed or are still owed to the host.
+- **Request (`0`, `2` or `4` bytes):**
+  - `[0..1]` (optional) `uint16_t ackEpoch`: the `newEpoch` of the last response received (`0` forces a full snapshot)
+  - `[2..3]` (optional) `uint16_t maxBytes`, ignored (the response is capped at `maxMtuBytes`)
+- **Delivery:** a slot is sent when its value differs from the value last sent, or when it is owed. Every newly subscribed slot is owed once. When `ackEpoch` is `0` or does not match the current epoch (the host missed a response), every slot becomes owed. Slots that do not fit in one response stay owed and go out in the next polls, which start where the previous response stopped. A host that always acknowledges the last epoch it received therefore ends up with every current value.
 - **Response (`6 + ...` bytes, capped at `maxMtuBytes`):**
   - `[0..1]` `uint16_t newEpoch`
   - `[2]` `uint8_t runState`
@@ -150,7 +199,7 @@ Poll changed (or all, if `ackEpoch == 0` or `ackEpoch != currentEpoch`) subscrib
   - `[4..5]` `uint16_t emittedCount`
   - `[6..]` repeated `emittedCount` entries of `{ uint16_t slotId, uint8_t rawVal[slotSize] }`
 
-### `0x32` — `PROT_OP_SLOT_READ_BATCH`
+### `0x32`: `PROT_OP_SLOT_READ_BATCH`
 Read an arbitrary list of VM slots in one frame.
 - **Request (`2 + 2 * count` bytes):**
   - `[0..1]` `uint16_t count`
@@ -159,7 +208,7 @@ Read an arbitrary list of VM slots in one frame.
   - `[0..1]` `uint16_t emittedCount`
   - `[2..]` repeated `emittedCount` entries of `{ uint16_t slotId, uint8_t rawVal[slotSize] }`
 
-### `0x33` — `PROT_OP_SLOT_WRITE_BATCH`
+### `0x33`: `PROT_OP_SLOT_WRITE_BATCH`
 Write values to an arbitrary list of VM slots in one frame.
 - **Request (`2 + ...` bytes):**
   - `[0..1]` `uint16_t count`
@@ -167,27 +216,81 @@ Write values to an arbitrary list of VM slots in one frame.
 - **Response (`2` bytes):**
   - `[0..1]` `uint16_t appliedCount`
 
-### `0x40` — `PROT_OP_RTC_GET`
+### `0x40`: `PROT_OP_RTC_GET`
 Read PLC hardware RTC time as signed 64-bit Unix seconds.
 - **Request:** Empty (`0` bytes).
 - **Response (`8` bytes):**
   - `[0..7]` `int64_t unixSec`
 
-### `0x41` — `PROT_OP_RTC_SET`
+### `0x41`: `PROT_OP_RTC_SET`
 Set PLC hardware RTC time.
 - **Request (`8` bytes):**
-  - `[0..7]` `int64_t unixSec`
+  - `[0..7]` `int64_t unixSec` (UTC, years `2000..2099`; other values return `PROT_STATUS_ERR_PARAM`)
 - **Response:** Empty (`0` bytes).
 
-### `0x50` — `PROT_OP_ONEWIRE_SCAN`
+### `0x50`: `PROT_OP_ONEWIRE_SCAN`
 Scan a 1-Wire bus on the given DIO pin for DS18B20/1-Wire ROM IDs (up to 8 sensors).
 - **Request (`0` or `1` byte):**
   - `[0]` (optional) `uint8_t dioPin` (defaults to `13`)
 - **Response (`1 + 8 * count` bytes):**
   - `[0]` `uint8_t count` (`0..8`)
   - `[1..]` `count` consecutive 8-byte ROM addresses
+- The scan drives the pin, so it is refused with `PROT_STATUS_ERR_BUSY` when the loaded program uses the pin for anything other than a DS18B20 bus (input, output, PWM, encoder, other bus). A free pin is returned to the state it was in before the scan.
 
-### `0x55` — `PROT_OP_MQTT_CONFIG_GET`
+### `0x51`: `PROT_OP_UNIT_CONFIG_GET`
+Read the unit configuration.
+- **Request:** Empty (`0` bytes).
+- **Response (`84` bytes):** the layout below. The password is never returned (bytes `38..47` are `0`).
+
+| Offset | Size | Field |
+| --- | --- | --- |
+| `0` | 16 | `char[16]` unit name, null-terminated (at most `15` bytes). Default `duinos`. |
+| `16` | 1 | `uint8_t stationId` (`1..247`; `0` and `248..255` are stored as `1`) |
+| `17` | 1 | `uint8_t ipMode`: `0` = DHCP, `1` = static (default) |
+| `18` | 4 | static IPv4 address (default `192.168.1.77`) |
+| `22` | 4 | subnet mask (default `255.255.255.0`) |
+| `26` | 4 | gateway (default `192.168.1.1`) |
+| `30` | 2 | `uint16_t tcpPort` (default `5020`; `0` in a SET keeps the current port) |
+| `32` | 1 | `uint8_t runOutputPin`: DO index lit while running, `0xFF` = none |
+| `33` | 1 | `uint8_t faultOutputPin`, `0xFF` = none |
+| `34` | 1 | `uint8_t estopOutputPin`, `0xFF` = none |
+| `35` | 1 | `uint8_t bootMode`: `0` = run the stored program at power-up, `1` = stay stopped |
+| `36` | 1 | `uint8_t safeOutputsOnStop` (`0`/`1`) |
+| `37` | 1 | `uint8_t watchdogEnabled` (`0`/`1`) |
+| `38` | 10 | SET only: new password, UTF-8, null-padded, at most `10` bytes (`PROT_UNIT_PASSWORD_BYTES`). First byte `0` = keep the current password. |
+| `48` | 1 | `uint8_t rs485Mode`: `0` = MaraProt, `1` = Modbus RTU master, `2` = Modbus RTU slave |
+| `49` | 1 | `uint8_t rs485BaudIndex`: `0..7` = `9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600` (invalid = `4`) |
+| `50` | 1 | `uint8_t ntpEnabled` (`0`/`1`, default `0`) |
+| `51` | 32 | `char[32]` NTP server host name or IPv4, null-terminated (default `pool.ntp.org`) |
+| `83` | 1 | flags. SET: bit `0` = clear the password (no login needed afterwards). GET: bit `1` = the unit runs in Ethernet mode (else USB). |
+
+### `0x52`: `PROT_OP_UNIT_CONFIG_SET`
+Save and apply the unit configuration.
+- **Request (`48`, `50` or `84` bytes):** the `0x51` layout. A `48`-byte request leaves the RS-485 settings, NTP settings and flags unchanged; a `50`-byte request leaves the NTP settings and flags unchanged.
+- **Response (`1` byte):** `[0]` `1`, sent before the settings take effect.
+- RS-485 baud changes are applied once this response has left the UART. Network changes are applied about `150` ms after the response.
+- **Password:** at most `10` bytes are stored. A longer password is cut to `10` bytes, and a host that logs in with the full string is then rejected, so hosts must limit the field to `10` bytes (UTF-8, cut on a character boundary). The password also serves as the Web HMI PIN.
+- When the password is set, changed or cleared, every other transport's session is logged out. The session that sent the request stays logged in with its current session key.
+
+### `0x53`: `PROT_OP_MODBUS_MAP_GET`
+Read the Modbus RTU slave map (up to `64` entries).
+- **Request:** Empty (`0` bytes).
+- **Response (`1 + 8 * count` bytes):**
+  - `[0]` `uint8_t count`
+  - `[1..]` `count` entries of `8` bytes:
+    - `[0]` `uint8_t table`: `0` = coil, `1` = discrete input, `2` = holding register, `3` = input register
+    - `[1]` `uint8_t targetKind`: `0` DI, `1` DO, `2` AI, `3` AO, `4` VM bool, `5` VM int, `6` VM float
+    - `[2..3]` `uint16_t modbusAddr`
+    - `[4..5]` `uint16_t targetIdx`
+    - `[6]` `uint8_t flags`: bit `0` = read-only (Modbus writes are refused)
+    - `[7]` reserved
+
+### `0x54`: `PROT_OP_MODBUS_MAP_SET`
+Replace and save the Modbus RTU slave map.
+- **Request (`1 + 8 * count` bytes):** the `0x53` layout, `count` `0..64`.
+- **Response (`1` byte):** `[0]` `1`. `PROT_STATUS_ERR_PARAM` for a bad count or length, `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed.
+
+### `0x55`: `PROT_OP_MQTT_CONFIG_GET`
 Read the MQTT publisher settings and its live status. The broker password is never returned.
 - **Request:** Empty (`0` bytes).
 - **Response (`172` bytes):**
@@ -207,14 +310,14 @@ Read the MQTT publisher settings and its live status. The broker password is nev
   - `[92..123]` `char[32]` username (empty = no authentication)
   - `[124..171]` `char[48]` base topic (default `plc`)
 
-### `0x56` — `PROT_OP_MQTT_CONFIG_SET`
+### `0x56`: `PROT_OP_MQTT_CONFIG_SET`
 Save and apply the MQTT publisher settings. The publisher reconnects if anything changed.
 - **Request (`204` bytes):** the `0x55` layout for bytes `0..171` (bytes `13..19` are ignored), then:
   - `[12]` `uint8_t flags`: `0x02` = keep the stored password and ignore bytes `172..203`
   - `[172..203]` `char[32]` password
 - **Response (`1` byte):** `[0]` `1`. Status `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed.
 
-### `0x57` — `PROT_OP_MQTT_MAP_GET`
+### `0x57`: `PROT_OP_MQTT_MAP_GET`
 Read the MQTT publish map (up to `32` rows), at most `15` rows per frame.
 - **Request (`0` or `1` byte):** `[0]` (optional) `uint8_t offset` of the first row
 - **Response (`3 + 32 * n` bytes):**
@@ -227,7 +330,7 @@ Read the MQTT publish map (up to `32` rows), at most `15` rows per frame.
     - `[8]` `uint8_t decimals` (VM float only, `0..6`)
     - `[9..31]` `char[23]` topic name. The topic is `<baseTopic>/<unitName>/<name>`. When the name is empty, it is `<kind><idx>`, e.g. `di3`, `f12`.
 
-### `0x58` — `PROT_OP_MQTT_MAP_SET`
+### `0x58`: `PROT_OP_MQTT_MAP_SET`
 Replace the MQTT publish map, sending pages in order from offset `0`. The last page (`offset + n == total`) applies the map and saves it to EEPROM. Send `total = 0, n = 0` to clear it.
 - **Request (`3 + 32 * n` bytes):** `[0]` `uint8_t total` (`0..32`), `[1]` `uint8_t offset`, `[2]` `uint8_t n` (`0..15`), then `n` rows in the `0x57` layout
 - **Response (`1` byte):** `[0]` `1` once the map is committed, `0` while more pages are expected. Status `PROT_STATUS_ERR_PARAM` for an out-of-order page or an invalid target (the upload must restart at offset `0`), `PROT_STATUS_ERR_STORAGE` if the map was applied but not saved.
@@ -239,9 +342,40 @@ Replace the MQTT publish map, sending pages in order from offset `0`. The last p
 - Failed connections retry with backoff from 2 s up to 60 s. Every row is republished after a reconnect or a map change.
 - These opcodes are not served by the Web HMI (HTTP) transport.
 
-### `0xF3` — `PROT_OP_FW_ENTER_ROM_DFU`
-Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF0000`).
+### `0xF3`: `PROT_OP_FW_ENTER_ROM_DFU`
+Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF0000`). Accepted only over USB CDC: the ROM bootloader offers only USB DFU and has no timeout, so over TCP, RS-485 or HTTP the request is refused with `PROT_STATUS_ERR_OPCODE`.
 - **Request (`4` bytes):**
   - `[0..3]` `uint32_t magic` (`0xDF00B007`, `PROT_DFU_MAGIC`)
 - **Response (`1` byte, sent prior to reset/jump):**
   - `[0]` `uint8_t accepted` (`1`)
+
+---
+
+## 5. Login and Encryption
+
+### Login
+- With a password set (default `admin`), every opcode except `PING`, `GET_INFO`, `AUTH_CHALLENGE` and `AUTH_VERIFY` returns `PROT_STATUS_ERR_AUTH` until the session has logged in.
+- Login: send `AUTH_CHALLENGE`, then `AUTH_VERIFY` with `proof = SHA-256(sessionKey || challenge)`, where `sessionKey = SHA-256(password || challenge)` and the password is its UTF-8 bytes without a terminator.
+- Each challenge allows one `AUTH_VERIFY`, successful or not. A new attempt needs a new challenge.
+- After `5` failed attempts on a transport, `AUTH_VERIFY` returns `PROT_STATUS_ERR_BUSY` for `1` s. A new TCP connection does not reset the count.
+- `AUTH_CHALLENGE` and a failed `AUTH_VERIFY` do not end a session that is already logged in. A successful `AUTH_VERIFY` replaces its session key.
+- A session ends as described in section 3 (Sessions), and when the password is set, changed or cleared from another transport.
+- With no password set, login is not needed and `AUTH_VERIFY` always succeeds. No session key is derived, so hosts send plaintext.
+
+### Encryption
+- Optional. After a successful login the host may set `PROT_FLAG_ENCRYPTED` on requests; the PLC then encrypts the response payload too and sets the flag. Plaintext requests are still accepted after login.
+- An encrypted request without a logged-in session returns `PROT_STATUS_ERR_AUTH`.
+- Only the payload is encrypted; the header and CRC are not, and the CRC covers the encrypted bytes as sent.
+- Keystream: for block `b = 0, 1, ...` of `32` bytes, `SHA-256(sessionKey || seqLo || seqHi || dir || b)`, XORed with the payload. `dir` is `0x01` for requests and `0x02` for responses; `seqLo, seqHi` is the frame's `seqId`.
+- The scheme has no message authentication and the keystream repeats when `seqId` wraps; it hides values from casual sniffing, not from an active attacker.
+
+---
+
+## 6. HTTP Transport (Web HMI)
+
+In Ethernet mode the Web HMI server forwards single MaraProt frames: `POST /api/mara` with one complete request frame as the body (`application/octet-stream`); the response body is the response frame.
+- The body length must equal `12 + payloadLen`, and encrypted frames are rejected (`400`).
+- Allowed without a PIN: `PING`, `GET_INFO`, `VM_STATUS`, `SLOT_READ_BATCH`, `WATCH_SUBSCRIBE`, `WATCH_POLL`, `RTC_GET`.
+- Allowed with the PIN (the unit password) in the `X-Hmi-Pin` header: `SLOT_WRITE_BATCH`, `VM_CONTROL`, `RTC_SET`, `UNIT_CONFIG_SET`, `MODBUS_MAP_SET`. A missing or wrong PIN returns `401`.
+- Every other opcode returns `403`, including `MODBUS_MAP_GET`, `UNIT_CONFIG_GET`, uploads and DFU.
+- There is no MaraProt login on this transport; `GET_INFO` reports `transportKind = 1` (TCP/IP). A frame that is not answered (for example one with the response flag set) returns `400`.

@@ -15,6 +15,10 @@
 #define PROT_CTRL_CLEAR_FAULT    6U
 #define PROT_CRYPT_DIR_REQ       0x01U
 #define PROT_CRYPT_DIR_RESP      0x02U
+#define PROT_VERSION_MASK        0xF0U
+
+/* One upload at a time: every transport writes the same imageBuf and EEPROM image area. */
+static ProtInstance_t *s_uploadOwner = NULL;
 
 static const uint32_t kSha256K[64] = {
     0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
@@ -144,10 +148,25 @@ static uint32_t read_u32_le(const uint8_t *p_buf)
 }
 #endif
 
+static uint32_t prot_now_ms(const ProtInstance_t *p_prot)
+{
+    return (p_prot->transport.get_uptime_ms != NULL) ? p_prot->transport.get_uptime_ms() : 0U;
+}
+
+// Ends an upload (committed or abandoned). An abandoned one leaves the VM STOPPED with no valid image.
+static void upload_end(ProtInstance_t *p_prot)
+{
+    p_prot->uploadActive = false;
+    if (s_uploadOwner == p_prot) {
+        s_uploadOwner = NULL;
+    }
+}
+
 static void send_response(ProtInstance_t *p_prot, uint16_t seqId, uint8_t opcode,
                           ProtStatus_t status, uint16_t payloadLen)
 {
-    if (p_prot->transport.tx_send == NULL || payloadLen > PROT_MAX_PAYLOAD_BYTES) {
+    if (p_prot->transport.tx_send == NULL || payloadLen > PROT_MAX_PAYLOAD_BYTES ||
+        p_prot->replySuppressed) {
         return;
     }
 
@@ -276,6 +295,10 @@ static void handle_upload_begin(ProtInstance_t *p_prot, uint16_t seqId, const ui
         send_response(p_prot, seqId, PROT_OP_VM_UPLOAD_BEGIN, PROT_STATUS_ERR_PARAM, 0U);
         return;
     }
+    if (s_uploadOwner != NULL && s_uploadOwner != p_prot && s_uploadOwner->uploadActive) {
+        send_response(p_prot, seqId, PROT_OP_VM_UPLOAD_BEGIN, PROT_STATUS_ERR_BUSY, 0U);
+        return;
+    }
 
     VM_SetState(p_prot->p_vm, VM_STATE_STOPPED);
     p_prot->p_vm->hasValidImage = false;
@@ -283,6 +306,8 @@ static void handle_upload_begin(ProtInstance_t *p_prot, uint16_t seqId, const ui
     p_prot->uploadExpectedCrc32   = crc32;
     p_prot->uploadNextOffset      = 0U;
     p_prot->uploadActive          = true;
+    p_prot->uploadLastMs          = prot_now_ms(p_prot);
+    s_uploadOwner                 = p_prot;
 
     uint16_t maxChunk = (uint16_t)(p_prot->transport.maxMtuBytes - 4U);
     write_u16_le(&p_prot->txBuf[PROT_HEADER_BYTES], maxChunk);
@@ -296,6 +321,7 @@ static void handle_upload_chunk(ProtInstance_t *p_prot, uint16_t seqId, const ui
         return;
     }
 
+    p_prot->uploadLastMs = prot_now_ms(p_prot);
     uint32_t offset   = read_u32_le(&p_req[0]);
     uint16_t dataLen  = (uint16_t)(reqLen - 4U);
     if ((offset + dataLen) > p_prot->uploadTotalBytes || offset > p_prot->uploadNextOffset) {
@@ -326,7 +352,7 @@ static void handle_upload_commit(ProtInstance_t *p_prot, uint16_t seqId, const u
         return;
     }
 
-    p_prot->uploadActive = false;
+    upload_end(p_prot);
     uint32_t fullCrc = VM_CalcCrc32(p_prot->p_vm->imageBuf, p_prot->uploadTotalBytes);
     if (fullCrc != p_prot->uploadExpectedCrc32) {
         send_response(p_prot, seqId, PROT_OP_VM_UPLOAD_COMMIT, PROT_STATUS_ERR_CRC, 0U);
@@ -364,12 +390,17 @@ static void handle_watch_subscribe(ProtInstance_t *p_prot, uint16_t seqId, const
         return;
     }
 
+    if (startIdx == 0U) {
+        memset(p_prot->watchOwed, 0, sizeof(p_prot->watchOwed));
+        p_prot->watchCursor = 0U;
+    }
     p_prot->watchCount = (uint16_t)(startIdx + count);
     p_prot->watchEpoch = 1U;
     for (uint16_t i = 0U; i < count; i++) {
         uint16_t dstIdx = (uint16_t)(startIdx + i);
         p_prot->watchSlots[dstIdx] = read_u16_le(&p_req[3U + (i * 2U)]);
         memset(p_prot->watchLastRaw[dstIdx], 0, VM_MAX_SLOT_BYTES);
+        p_prot->watchOwed[dstIdx >> 3U] |= (uint8_t)(1U << (dstIdx & 7U));  /* first poll sends it */
     }
 
     write_u16_le(&p_prot->txBuf[PROT_HEADER_BYTES + 0U], p_prot->watchCount);
@@ -389,22 +420,41 @@ static void handle_watch_poll(ProtInstance_t *p_prot, uint16_t seqId, const uint
         maxPayload = PROT_MAX_PAYLOAD_BYTES;
     }
 
+    // A forced poll means the host missed a response: every slot is owed until it has been
+    // sent, so slots cut off by the MTU go out in the next polls even if they do not change.
+    uint16_t n = p_prot->watchCount;
+    if (forceFull) {
+        for (uint16_t i = 0U; i < n; i++) {
+            p_prot->watchOwed[i >> 3U] |= (uint8_t)(1U << (i & 7U));
+        }
+    }
+    // Start where the last cut-off poll stopped, so busy early slots cannot starve later ones.
+    uint16_t start = (p_prot->watchCursor < n) ? p_prot->watchCursor : 0U;
     uint8_t curRaw[VM_MAX_SLOT_BYTES];
-    for (uint16_t i = 0U; i < p_prot->watchCount; i++) {
+    for (uint16_t k = 0U; k < n; k++) {
+        uint16_t i = (uint16_t)(start + k);
+        if (i >= n) {
+            i = (uint16_t)(i - n);
+        }
+        uint8_t  bit    = (uint8_t)(1U << (i & 7U));
         uint16_t slotId = p_prot->watchSlots[i];
         uint8_t  valLen = VM_ReadSlotRaw(p_prot->p_vm, slotId, curRaw);
         if (valLen == 0U) {
+            p_prot->watchOwed[i >> 3U] &= (uint8_t)~bit;
             continue;
         }
-        if (!forceFull && memcmp(curRaw, p_prot->watchLastRaw[i], valLen) == 0) {
+        if ((p_prot->watchOwed[i >> 3U] & bit) == 0U &&
+            memcmp(curRaw, p_prot->watchLastRaw[i], valLen) == 0) {
             continue;
         }
         if ((pos + 2U + valLen) > maxPayload) {
+            p_prot->watchCursor = i;
             break;
         }
         write_u16_le(&p_out[pos], slotId);
         memcpy(&p_out[pos + 2U], curRaw, valLen);
         memcpy(p_prot->watchLastRaw[i], curRaw, valLen);
+        p_prot->watchOwed[i >> 3U] &= (uint8_t)~bit;
         pos += (uint16_t)(2U + valLen);
         emitted++;
     }
@@ -493,7 +543,8 @@ static void handle_auth_challenge(ProtInstance_t *p_prot, uint16_t seqId)
                                                           : (seed = (seed * 1664525U) + 1013904223U);
         write_u32_le(&p_prot->authChallenge[i * 4U], r);
     }
-    p_prot->authValid = false;
+    // A new challenge does not end the current session: on a shared RS485 bus anyone may send one.
+    p_prot->authChallengeValid = true;
     p_prot->txBuf[PROT_HEADER_BYTES] = p_prot->authRequired ? 1U : 0U;
     memcpy(&p_prot->txBuf[PROT_HEADER_BYTES + 1U], p_prot->authChallenge, PROT_AUTH_CHALLENGE_BYTES);
     p_prot->replyEncrypted = false;
@@ -504,7 +555,8 @@ static void handle_auth_verify(ProtInstance_t *p_prot, uint16_t seqId, const uin
 {
     p_prot->replyEncrypted = false;
     if (!p_prot->authRequired) {
-        p_prot->authValid = true;
+        p_prot->authValid          = true;
+        p_prot->authChallengeValid = false;
         p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
         send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 1U);
         return;
@@ -512,6 +564,20 @@ static void handle_auth_verify(ProtInstance_t *p_prot, uint16_t seqId, const uin
     if (reqLen < PROT_AUTH_KEY_BYTES) {
         send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_ERR_PARAM, 0U);
         return;
+    }
+    // One proof per challenge, so a captured proof cannot be replayed and guesses cost a round trip.
+    if (!p_prot->authChallengeValid) {
+        send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_ERR_AUTH, 0U);
+        return;
+    }
+    p_prot->authChallengeValid = false;
+    uint32_t nowMs = prot_now_ms(p_prot);
+    if (p_prot->authFailCount >= PROT_AUTH_MAX_FAILS) {
+        if ((int32_t)(nowMs - p_prot->authLockUntilMs) < 0) {
+            send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_ERR_BUSY, 0U);
+            return;
+        }
+        p_prot->authFailCount = 0U;
     }
     uint8_t sessionKey[PROT_AUTH_KEY_BYTES];
     uint8_t expected[PROT_AUTH_KEY_BYTES];
@@ -526,11 +592,16 @@ static void handle_auth_verify(ProtInstance_t *p_prot, uint16_t seqId, const uin
         diff |= (uint8_t)(expected[i] ^ p_req[i]);
     }
     if (diff != 0U) {
-        p_prot->authValid = false;
+        // A wrong proof does not end an existing session either (same reason as above).
+        p_prot->authFailCount++;
+        if (p_prot->authFailCount >= PROT_AUTH_MAX_FAILS) {
+            p_prot->authLockUntilMs = nowMs + PROT_AUTH_LOCKOUT_MS;
+        }
         send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_ERR_AUTH, 0U);
         return;
     }
     memcpy(p_prot->sessionKey, sessionKey, PROT_AUTH_KEY_BYTES);
+    p_prot->authFailCount = 0U;
     p_prot->authValid = true;
     p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
     send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 1U);
@@ -601,9 +672,9 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
         p_prot->password[0]  = '\0';
         p_prot->authRequired = false;
     } else if (p_req[38] != '\0') {
-        char newPw[11];
-        memcpy(newPw, &p_req[38], 10U);
-        newPw[10] = '\0';
+        char newPw[PROT_UNIT_PASSWORD_BYTES + 1U];
+        memcpy(newPw, &p_req[38], PROT_UNIT_PASSWORD_BYTES);
+        newPw[PROT_UNIT_PASSWORD_BYTES] = '\0';
         strncpy(p_prot->password, newPw, PROT_MAX_PASSWORD_BYTES);
         p_prot->password[PROT_MAX_PASSWORD_BYTES] = '\0';
         p_prot->authRequired = (p_prot->password[0] != '\0');
@@ -613,7 +684,11 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
     send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET, PROT_STATUS_OK, 1U);
 
     if (p_prot->transport.unit_config_saved != NULL) {
+        // A password change logs out every transport; the session that made it stays logged
+        // in (MaraFlow writes the Modbus and MQTT maps right after, on the same connection).
+        bool wasValid = p_prot->authValid;
         p_prot->transport.unit_config_saved(&p_prot->unitConfig, p_prot->password);
+        p_prot->authValid = wasValid;
     }
 }
 
@@ -782,7 +857,10 @@ static void dispatch_frame(ProtInstance_t *p_prot)
     uint16_t       payloadLen = p_prot->rxExpectedPayload;
     uint8_t       *p_payload  = &p_prot->rxBuf[PROT_HEADER_BYTES];
 
-    if (p_prot->transport.kind == PROT_TRANSPORT_RS485 &&
+    bool           rs485      = (p_prot->transport.kind == PROT_TRANSPORT_RS485);
+
+    p_prot->replySuppressed = false;
+    if (rs485 &&
         stationId != PROT_STATION_P2P &&
         stationId != PROT_STATION_BROADCAST &&
         stationId != p_prot->transport.stationId) {
@@ -793,8 +871,26 @@ static void dispatch_frame(ProtInstance_t *p_prot)
     uint16_t crcCalc = PROT_CalcCrc16(p_prot->rxBuf, (uint16_t)(PROT_HEADER_BYTES + payloadLen));
     uint16_t crcRx   = read_u16_le(&p_prot->rxBuf[PROT_HEADER_BYTES + payloadLen]);
     if (crcCalc != crcRx) {
-        send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_CRC, 0U);
+        // On a bus a corrupt frame may have been for another station: stay silent.
+        if (!rs485) {
+            send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_CRC, 0U);
+        }
         return;
+    }
+
+    // A response (another station's reply, or our own echo) is never executed as a request.
+    if ((verFlags & PROT_FLAG_RESPONSE) != 0U) {
+        return;
+    }
+    if ((verFlags & PROT_VERSION_MASK) != PROT_VERSION_1) {
+        if (!rs485) {
+            send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_PARAM, 0U);
+        }
+        return;
+    }
+    // Broadcast on a bus: every station executes it, none answers (the replies would collide).
+    if (rs485 && stationId == PROT_STATION_BROADCAST) {
+        p_prot->replySuppressed = true;
     }
 
     if ((verFlags & PROT_FLAG_ENCRYPTED) != 0U) {
@@ -861,6 +957,10 @@ static void dispatch_frame(ProtInstance_t *p_prot)
                 uint8_t dioPin = (payloadLen >= 1U) ? p_payload[0] : 13U;
                 uint8_t roms[8U * 8U];
                 uint8_t count = p_prot->transport.onewire_scan(dioPin, roms, 8U);
+                if (count == PROT_ONEWIRE_PIN_BUSY) {
+                    send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_BUSY, 0U);
+                    break;
+                }
                 if (count > 8U) { count = 8U; }
                 p_prot->txBuf[PROT_HEADER_BYTES] = count;
                 if (count > 0U) {
@@ -935,7 +1035,10 @@ static void dispatch_frame(ProtInstance_t *p_prot)
         case PROT_OP_MQTT_MAP_GET:     handle_mqtt_map_get(p_prot, seqId, p_payload, payloadLen); break;
         case PROT_OP_MQTT_MAP_SET:     handle_mqtt_map_set(p_prot, seqId, p_payload, payloadLen); break;
         case PROT_OP_FW_ENTER_ROM_DFU: {
-            if (payloadLen >= 4U && read_u32_le(p_payload) == PROT_DFU_MAGIC && p_prot->transport.enter_dfu != NULL) {
+            if (p_prot->transport.enter_dfu == NULL) {
+                // ROM DFU works only over USB; elsewhere it would leave the PLC offline.
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_OPCODE, 0U);
+            } else if (payloadLen >= 4U && read_u32_le(p_payload) == PROT_DFU_MAGIC) {
                 p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
                 send_response(p_prot, seqId, opcode, PROT_STATUS_OK, 1U);
                 p_prot->transport.enter_dfu();
@@ -1004,11 +1107,56 @@ bool PROT_Init(ProtInstance_t *p_prot, VmInstance_t *p_vm, const ProtTransport_t
     return true;
 }
 
+void PROT_Logout(ProtInstance_t *p_prot)
+{
+    if (p_prot == NULL) {
+        return;
+    }
+    // authValid false also when no password is set: plaintext still passes the gate, but an
+    // encrypted frame needs a fresh AUTH_VERIFY instead of reusing a stale session key.
+    p_prot->authValid          = false;
+    p_prot->authChallengeValid = false;
+    p_prot->replyEncrypted     = false;
+}
+
+void PROT_ResetSession(ProtInstance_t *p_prot)
+{
+    if (p_prot == NULL) {
+        return;
+    }
+    p_prot->rxState = PROT_RX_SOF0;
+    p_prot->rxPos   = 0U;
+    PROT_Logout(p_prot);
+    p_prot->watchCount  = 0U;
+    p_prot->watchEpoch  = 0U;
+    p_prot->watchCursor = 0U;
+    memset(p_prot->watchOwed, 0, sizeof(p_prot->watchOwed));
+    upload_end(p_prot);
+}
+
+void PROT_Poll(ProtInstance_t *p_prot)
+{
+    if (p_prot == NULL || !p_prot->uploadActive) {
+        return;
+    }
+    if ((prot_now_ms(p_prot) - p_prot->uploadLastMs) >= PROT_UPLOAD_IDLE_MS) {
+        upload_end(p_prot);
+    }
+}
+
 void PROT_FeedByte(ProtInstance_t *p_prot, uint8_t byte)
 {
     if (p_prot == NULL) {
         return;
     }
+
+    // Drop a partial frame after a gap, so a lost byte or a client that went away cannot
+    // swallow the next frames.
+    uint32_t nowMs = prot_now_ms(p_prot);
+    if (p_prot->rxState != PROT_RX_SOF0 && (nowMs - p_prot->rxLastByteMs) >= PROT_RX_GAP_TIMEOUT_MS) {
+        p_prot->rxState = PROT_RX_SOF0;
+    }
+    p_prot->rxLastByteMs = nowMs;
 
     switch (p_prot->rxState) {
         case PROT_RX_SOF0:

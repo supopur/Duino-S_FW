@@ -189,6 +189,11 @@ static osSemaphoreId_t   g_plc_hal_tcpTxSem = NULL;
 static uint8_t           g_plc_hal_tcpTxBuf[PROT_MAX_FRAME_BYTES];
 static uint16_t          g_plc_hal_tcpTxLen = 0U;
 static bool              g_plc_hal_tcpTxOk  = false;
+static bool              g_plc_hal_tcpTxLate = false;   /* a timed-out tcp_tx_cb has not run yet */
+static volatile bool     g_plc_hal_tcpSessionReset = false;   /* set in tcpip_thread on accept/close */
+static volatile uint16_t g_plc_hal_tcpResetHead = 0U;   /* ring bytes before this are the old client's */
+static volatile bool     g_plc_hal_rs485CfgPending = false;   /* re-init the UART once TX is idle */
+static uint32_t          g_plc_hal_dsPinMask = 0U;      /* DIO pins the program uses as DS18B20 buses */
 static uint16_t          g_plc_hal_boundTcpPort = 0U;
 static ProtUnitConfig_t  g_plc_hal_unitConfig;
 static char              g_plc_hal_password[PROT_MAX_PASSWORD_BYTES + 1U] = "admin";
@@ -1337,13 +1342,22 @@ static uint64_t hal_retentive_read(uint16_t paramId)
     return g_plc_hal_retRam[paramId];
 }
 
+// tcpip_thread: the MaraProt session ends with the connection. PLC_HAL_PollProtocol applies it.
+static void tcp_mark_session_reset(void)
+{
+    g_plc_hal_tcpResetHead    = g_plc_hal_rxHead;
+    g_plc_hal_tcpSessionReset = true;
+}
+
 static err_t tcp_on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t err)
 {
     (void)arg;
     if (p == NULL) {
         if (g_plc_hal_clientPcb == tpcb) {
             g_plc_hal_clientPcb = NULL;
+            tcp_mark_session_reset();
         }
+        tcp_err(tpcb, NULL);
         tcp_close(tpcb);
         return ERR_OK;
     }
@@ -1361,9 +1375,13 @@ static err_t tcp_on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
 
 static void tcp_on_err(void *arg, err_t err)
 {
-    (void)arg;
     (void)err;
-    g_plc_hal_clientPcb = NULL;
+    // arg is the pcb this callback was registered for: an error on an old pcb must not
+    // drop the current client.
+    if (g_plc_hal_clientPcb == (struct tcp_pcb *)arg) {
+        g_plc_hal_clientPcb = NULL;
+        tcp_mark_session_reset();
+    }
 }
 
 static err_t tcp_on_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
@@ -1377,6 +1395,8 @@ static err_t tcp_on_accept(void *arg, struct tcp_pcb *newpcb, err_t err)
         g_plc_hal_clientPcb = NULL;
     }
     g_plc_hal_clientPcb = newpcb;
+    tcp_mark_session_reset();   /* the new client starts logged out with a clean parser */
+    tcp_arg(newpcb, newpcb);
     tcp_nagle_disable(newpcb);
     tcp_recv(newpcb, tcp_on_recv);
     tcp_err(newpcb, tcp_on_err);
@@ -1429,14 +1449,23 @@ static bool tcp_tx_send(const uint8_t *p_data, uint16_t lenBytes)
     if (p_data == NULL || lenBytes == 0U || lenBytes > PROT_MAX_FRAME_BYTES || g_plc_hal_clientPcb == NULL) {
         return false;
     }
+    // A callback that timed out still reads the buffer and releases the semaphore once:
+    // wait for that before reusing the buffer, so the semaphore stays in step.
+    if (g_plc_hal_tcpTxLate) {
+        if (g_plc_hal_tcpTxSem == NULL || osSemaphoreAcquire(g_plc_hal_tcpTxSem, 200U) != osOK) {
+            return false;
+        }
+        g_plc_hal_tcpTxLate = false;
+    }
     memcpy(g_plc_hal_tcpTxBuf, p_data, lenBytes);
     g_plc_hal_tcpTxLen = lenBytes;
     g_plc_hal_tcpTxOk  = false;
     if (tcpip_callback(tcp_tx_cb, NULL) != ERR_OK) {
         return false;
     }
-    if (g_plc_hal_tcpTxSem != NULL) {
-        osSemaphoreAcquire(g_plc_hal_tcpTxSem, 200U);
+    if (g_plc_hal_tcpTxSem != NULL && osSemaphoreAcquire(g_plc_hal_tcpTxSem, 200U) != osOK) {
+        g_plc_hal_tcpTxLate = true;
+        return false;
     }
     return g_plc_hal_tcpTxOk;
 }
@@ -1521,11 +1550,19 @@ bool PLC_HAL_IsEthMode(void)
     return (RTC->BKP2R == PLC_ETH_BKP_MAGIC);
 }
 
+extern USBD_HandleTypeDef hUsbDeviceFS;
+
 static bool cdc_tx_send(const uint8_t *p_data, uint16_t lenBytes)
 {
     for (uint8_t attempt = 0U; attempt < PLC_CDC_TX_RETRIES; attempt++) {
         uint8_t res = CDC_Transmit_FS((uint8_t *)(uintptr_t)p_data, lenBytes);
         if (res == USBD_OK) {
+            // The IN transfer reads p_data (the protocol TX buffer) in place: wait until it is
+            // done so the next response cannot overwrite it mid-transfer.
+            const volatile USBD_CDC_HandleTypeDef *p_cdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+            for (uint8_t w = 0U; p_cdc != NULL && p_cdc->TxState != 0U && w < PLC_CDC_TX_RETRIES; w++) {
+                osDelay(1);
+            }
             return true;
         }
         if (res != USBD_BUSY) {
@@ -2293,6 +2330,7 @@ static int32_t hal_comm_exec(uint8_t busType, uint16_t descId, int64_t txVal, in
             return -1;
         }
         g_plc_hal_dioMode[dioPin] = DIO_MODE_PERIPH;
+        g_plc_hal_dsPinMask |= (1UL << dioPin);
 
         float tempC = 0.0f;
         bool ok = false;
@@ -2412,8 +2450,43 @@ static uint8_t hal_onewire_scan(uint8_t dioPin, uint8_t *p_outRoms8, uint8_t max
     if (dioPin >= PLC_DIO_MAX_INDEX || kDioMap[dioPin].p_port == NULL || p_outRoms8 == NULL) {
         return 0U;
     }
+    // The scan pulses the pin low and leaves it open-drain: only a free pin or one of the
+    // program's own DS18B20 buses may be scanned.
+    PlcDioMode_t mode  = g_plc_hal_dioMode[dioPin];
+    bool         dsBus = (mode == DIO_MODE_PERIPH) && ((g_plc_hal_dsPinMask & (1UL << dioPin)) != 0U);
+    if (mode != DIO_MODE_UNCONFIGURED && !dsBus) {
+        return PROT_ONEWIRE_PIN_BUSY;
+    }
+    GPIO_TypeDef *p_port = kDioMap[dioPin].p_port;
+    uint16_t      pin    = kDioMap[dioPin].pin;
+    uint32_t      pos    = (uint32_t)__builtin_ctz(pin);
+    uint32_t      m2     = 3UL << (pos * 2U);
+    uint32_t      moder  = p_port->MODER & m2;
+    uint32_t      otyper = p_port->OTYPER & pin;
+    uint32_t      ospeed = p_port->OSPEEDR & m2;
+    uint32_t      pupdr  = p_port->PUPDR & m2;
+    bool          high   = (p_port->ODR & pin) != 0U;
+
     uint8_t limit = (maxSensors < DS18B20_MAX_SENSORS) ? maxSensors : DS18B20_MAX_SENSORS;
-    return DS18B20_ScanBus(kDioMap[dioPin].p_port, kDioMap[dioPin].pin, p_outRoms8, limit);
+    uint8_t found = DS18B20_ScanBus(p_port, pin, p_outRoms8, limit);
+
+    if (!dsBus) {
+        if (g_plc_hal_dioMode[dioPin] != DIO_MODE_UNCONFIGURED) {
+            // The program claimed the pin during the scan: make its next access set it up again.
+            g_plc_hal_dioMode[dioPin] = DIO_MODE_UNCONFIGURED;
+        } else {
+            // Put the free pin back the way it was found.
+            p_port->BSRR = high ? (uint32_t)pin : ((uint32_t)pin << 16U);
+            uint32_t primask = __get_PRIMASK();
+            __disable_irq();
+            p_port->PUPDR   = (p_port->PUPDR & ~m2) | pupdr;
+            p_port->OSPEEDR = (p_port->OSPEEDR & ~m2) | ospeed;
+            p_port->OTYPER  = (p_port->OTYPER & ~(uint32_t)pin) | otyper;
+            p_port->MODER   = (p_port->MODER & ~m2) | moder;
+            __set_PRIMASK(primask);
+        }
+    }
+    return found;
 }
 
 static void enter_rom_dfu(void)
@@ -2919,14 +2992,23 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
     if (g_plc_hal_unitConfig.tcpPort == 0U) {
         g_plc_hal_unitConfig.tcpPort = PLC_ETH_TCP_PORT;
     }
-    if (p_password != NULL) {
+    bool pwChanged = false;
+    if (p_password != NULL && p_password != g_plc_hal_password) {
+        pwChanged = (strncmp(g_plc_hal_password, p_password, PROT_MAX_PASSWORD_BYTES) != 0);
         strncpy(g_plc_hal_password, p_password, PROT_MAX_PASSWORD_BYTES);
         g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
     }
 
     sync_prot_unit_config(&g_plc_hal_prot);
     sync_prot_unit_config(&g_plc_hal_rs485Prot);
-    rs485_apply_uart_config();
+    if (pwChanged) {
+        // A new, changed or cleared password ends every session (the caller keeps its own,
+        // see handle_unit_config_set). The HTTP instance has no session to end.
+        PROT_Logout(&g_plc_hal_prot);
+        PROT_Logout(&g_plc_hal_rs485Prot);
+    }
+    // Over RS485 the reply to this request may still be on the wire: re-init after it.
+    g_plc_hal_rs485CfgPending = true;
     SNTP_Client_Configure(g_plc_hal_unitConfig.ntpEnabled != 0U,
                           g_plc_hal_unitConfig.ntpServer,
                           hal_rtc_set_unix_sec);
@@ -3129,7 +3211,7 @@ bool PLC_HAL_Init(void)
         .rtc_get           = hal_rtc_unix_sec,
         .rtc_set           = hal_rtc_set_unix_sec,
         .onewire_scan      = hal_onewire_scan,
-        .enter_dfu         = enter_rom_dfu,
+        .enter_dfu         = ethMode ? NULL : enter_rom_dfu,   /* ROM DFU is USB only */
         .rng_next          = hal_rng_next,
         .p_password        = g_plc_hal_password,
         .unit_config_saved = hal_unit_config_saved,
@@ -3158,6 +3240,7 @@ bool PLC_HAL_Init(void)
     ProtTransport_t rs485Transport = transport;
     rs485Transport.kind            = PROT_TRANSPORT_RS485;
     rs485Transport.tx_send         = rs485_tx_send;
+    rs485Transport.enter_dfu       = NULL;
     bool rs485Ok = PROT_Init(&g_plc_hal_rs485Prot, &g_plc_hal_vm, &rs485Transport);
     if (rs485Ok) {
         g_plc_hal_rs485Prot.unitConfig = g_plc_hal_unitConfig;
@@ -3183,6 +3266,25 @@ void PLC_HAL_CdcRxPush(const uint8_t *p_data, uint32_t lenBytes)
     }
 }
 
+// Protocol task: start a new TCP session, skipping what the old client left in the ring.
+static void tcp_apply_session_reset(void)
+{
+    if (!g_plc_hal_tcpSessionReset) {
+        return;
+    }
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    bool pending = g_plc_hal_tcpSessionReset;
+    if (pending) {
+        g_plc_hal_rxTail          = g_plc_hal_tcpResetHead;
+        g_plc_hal_tcpSessionReset = false;
+    }
+    __set_PRIMASK(primask);
+    if (pending) {
+        PROT_ResetSession(&g_plc_hal_prot);
+    }
+}
+
 void PLC_HAL_PollProtocol(void)
 {
     poll_comm_mode_switch();
@@ -3194,9 +3296,26 @@ void PLC_HAL_PollProtocol(void)
         tcpip_callback(tcp_server_init_cb, NULL);
     }
 
+    if (g_plc_hal_rs485CfgPending &&
+        HAL_UART_GetState(&huart3) != HAL_UART_STATE_BUSY_TX &&
+        HAL_UART_GetState(&huart3) != HAL_UART_STATE_BUSY_TX_RX) {
+        g_plc_hal_rs485CfgPending = false;
+        rs485_apply_uart_config();
+    }
+
+    tcp_apply_session_reset();
+    PROT_Poll(&g_plc_hal_prot);
+    PROT_Poll(&g_plc_hal_rs485Prot);
+
     bool prevUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
 
     while (g_plc_hal_rxTail != g_plc_hal_rxHead) {
+        // Checked after the head was read: a byte pushed after an accept is never fed
+        // to the old session.
+        if (g_plc_hal_tcpSessionReset) {
+            tcp_apply_session_reset();
+            continue;
+        }
         uint8_t byte = g_plc_hal_cdcRxBuf[g_plc_hal_rxTail];
         g_plc_hal_rxTail = (uint16_t)((g_plc_hal_rxTail + 1U) % PLC_HAL_CDC_RX_BUF_SIZE);
         PROT_FeedByte(&g_plc_hal_prot, byte);
@@ -3224,6 +3343,7 @@ void PLC_HAL_PollProtocol(void)
         stop_all_pwm_outputs();
         stop_all_motion_axes();
         memset(g_plc_hal_dioMode, 0, sizeof(g_plc_hal_dioMode));
+        g_plc_hal_dsPinMask = 0U;
         g_plc_hal_safeOutputsApplied = false;
         reset_shield_peripherals();
         PlcEepromHeader_t hdr = {
