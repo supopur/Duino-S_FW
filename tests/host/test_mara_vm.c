@@ -2,6 +2,7 @@
  * cases, FirstScan, E-stop latching, accumulators. Built with UBSan, so signed overflow or
  * INT_MIN / -1 in the interpreter fails the run. */
 #include "mara_vm.h"
+#include "plc_img_hdr.h"
 #include "test.h"
 #include <math.h>
 #include <stdint.h>
@@ -213,17 +214,48 @@ static void test_first_scan_per_thread(void)
     for (int i = 0; i < 5; i++) {
         CHECK_EQ(VM_StepThread(&g_vm, order[i], 5000U), VM_OK);
         CHECK_EQ(rd_bool(S_BOOL(order[i])), 1);
+        CHECK_EQ(rd_int(S_INT(order[i])), 0);
     }
+    /* Step thread 4 extra times; thread 2 must keep its own independent ScanCount. */
+    CHECK_EQ(VM_StepThread(&g_vm, 4, 5000U), VM_OK);
+    CHECK_EQ(rd_bool(S_BOOL(4)), 0);
+    CHECK_EQ(rd_int(S_INT(4)), 1);
+    CHECK_EQ(VM_StepThread(&g_vm, 4, 5000U), VM_OK);
+    CHECK_EQ(rd_int(S_INT(4)), 2);
+
     for (int i = 0; i < 5; i++) {
         CHECK_EQ(VM_StepThread(&g_vm, order[i], 5000U), VM_OK);
         CHECK_EQ(rd_bool(S_BOOL(order[i])), 0);
     }
+    CHECK_EQ(rd_int(S_INT(4)), 3);
+    CHECK_EQ(rd_int(S_INT(2)), 1);
+    CHECK_EQ(rd_int(S_INT(5)), 1);
+
     VM_Reset(&g_vm);
     CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
     CHECK_EQ(rd_bool(S_BOOL(2)), 1);
-    g_vm.scanCount = 0x80000005U;   /* ScanCount output never goes negative */
+    CHECK_EQ(rd_int(S_INT(2)), 0);
+
+    /* Wrapping past 2^31 must not go negative and must not re-trigger FirstScan. */
+    g_vm.threadSteps[2] = 0x7FFFFFFFU;
     CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
-    CHECK(rd_int(S_INT(2)) >= 0);
+    CHECK_EQ(rd_bool(S_BOOL(2)), 0);
+    CHECK_EQ(rd_int(S_INT(2)), INT32_MAX);
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
+    CHECK_EQ(rd_bool(S_BOOL(2)), 0);
+    CHECK_EQ(rd_int(S_INT(2)), 0);
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
+    CHECK_EQ(rd_bool(S_BOOL(2)), 0);
+    CHECK_EQ(rd_int(S_INT(2)), 1);
+
+    /* Wrapping past 2^32 must also stay non-negative and keep FirstScan false. */
+    g_vm.threadSteps[2] = 0xFFFFFFFFU;
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
+    CHECK_EQ(rd_bool(S_BOOL(2)), 0);
+    CHECK_EQ(rd_int(S_INT(2)), INT32_MAX);
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 5000U), VM_OK);
+    CHECK_EQ(rd_bool(S_BOOL(2)), 0);
+    CHECK_EQ(rd_int(S_INT(2)), 0);
 }
 
 static void test_image_validation(void)
@@ -380,6 +412,132 @@ static void test_sensor_keeps_last_good(void)
     g_commErr = 0;
 }
 
+static void emit_pid_ex(Img_t *im, int t, uint8_t flags, uint16_t outSlot, uint16_t pvSlot,
+                        uint16_t spSlot, uint16_t kpSlot, uint16_t kiSlot, uint16_t kdSlot,
+                        uint16_t minSlot, uint16_t maxSlot, uint16_t ffSlot, uint16_t pidIdx)
+{
+    OP(im, t, VM_OP_PID_EX, flags,
+       EN, outSlot, pvSlot,
+       spSlot, kpSlot, kiSlot, kdSlot,
+       EN, EN, minSlot, maxSlot,
+       ffSlot, EN, EN, EN,
+       pidIdx, 0,
+       0, 0,   /* tfSec = 0.0 (unfiltered) */
+       0, 0);  /* deadband = 0.0 */
+}
+
+static void test_pid_derivative_sign(void)
+{
+    static Img_t im;
+    memset(&im, 0, sizeof(im));
+    init_float(&im, S_FLOAT(0), 10.0f);   /* PV */
+    init_float(&im, S_FLOAT(1), 10.0f);   /* SP */
+    init_float(&im, S_FLOAT(2), 0.0f);    /* Kp = 0: isolate D term */
+    init_float(&im, S_FLOAT(3), 0.0f);    /* Ki = 0 */
+    init_float(&im, S_FLOAT(4), 1.0f);    /* Kd = 1.0 s */
+    init_float(&im, S_FLOAT(5), -1000.0f);/* Min */
+    init_float(&im, S_FLOAT(6), 1000.0f); /* Max */
+    init_float(&im, S_FLOAT(7), 50.0f);   /* FF = 50 so negative/positive D stays unclamped */
+
+    /* idx 0: Reverse, On Measurement (flags 0x00) */
+    emit_pid_ex(&im, 2, 0x00U, S_FLOAT(10), S_FLOAT(0), S_FLOAT(1), S_FLOAT(2), S_FLOAT(3), S_FLOAT(4), S_FLOAT(5), S_FLOAT(6), S_FLOAT(7), 0U);
+    /* idx 1: Reverse, On Error (flags 0x04) */
+    emit_pid_ex(&im, 2, 0x04U, S_FLOAT(11), S_FLOAT(0), S_FLOAT(1), S_FLOAT(2), S_FLOAT(3), S_FLOAT(4), S_FLOAT(5), S_FLOAT(6), S_FLOAT(7), 1U);
+    /* idx 2: Direct, On Measurement (flags 0x01) */
+    emit_pid_ex(&im, 2, 0x01U, S_FLOAT(12), S_FLOAT(0), S_FLOAT(1), S_FLOAT(2), S_FLOAT(3), S_FLOAT(4), S_FLOAT(5), S_FLOAT(6), S_FLOAT(7), 2U);
+    /* idx 3: Direct, On Error (flags 0x05) */
+    emit_pid_ex(&im, 2, 0x05U, S_FLOAT(13), S_FLOAT(0), S_FLOAT(1), S_FLOAT(2), S_FLOAT(3), S_FLOAT(4), S_FLOAT(5), S_FLOAT(6), S_FLOAT(7), 3U);
+    halt(&im, 2);
+
+    vm_start(&im);
+    /* Scan 1: PV == SP == 10, no derivative kick -> all outputs == FF (50). */
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 100000U), VM_OK);
+    CHECK(fabsf(rd_float(S_FLOAT(10)) - 50.0f) < 1e-4f);
+    CHECK(fabsf(rd_float(S_FLOAT(11)) - 50.0f) < 1e-4f);
+    CHECK(fabsf(rd_float(S_FLOAT(12)) - 50.0f) < 1e-4f);
+    CHECK(fabsf(rd_float(S_FLOAT(13)) - 50.0f) < 1e-4f);
+
+    /* Scan 2: PV rises from 10 to 12 over dt = 0.1 s (dPV/dt = +20).
+     * Reverse: D = -Kd * dPV/dt = -20 -> Out = 30.
+     * Direct:  D = +Kd * dPV/dt = +20 -> Out = 70 (matches Direct + On Error at constant SP). */
+    float pv = 12.0f;
+    VM_WriteSlotRaw(&g_vm, S_FLOAT(0), (const uint8_t *)&pv);
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 100000U), VM_OK);
+    CHECK(fabsf(rd_float(S_FLOAT(10)) - 30.0f) < 1e-3f);
+    CHECK(fabsf(rd_float(S_FLOAT(11)) - 30.0f) < 1e-3f);
+    CHECK(fabsf(rd_float(S_FLOAT(12)) - 70.0f) < 1e-3f);
+    CHECK(fabsf(rd_float(S_FLOAT(13)) - 70.0f) < 1e-3f);
+
+    /* Scan 3: SP steps 10 -> 15 while PV stays 12.
+     * On Measurement must have zero SP-kick (D = 0 -> Out = 50), while On Error kicks. */
+    float sp = 15.0f;
+    VM_WriteSlotRaw(&g_vm, S_FLOAT(1), (const uint8_t *)&sp);
+    CHECK_EQ(VM_StepThread(&g_vm, 2, 100000U), VM_OK);
+    CHECK(fabsf(rd_float(S_FLOAT(10)) - 50.0f) < 1e-3f);
+    CHECK(fabsf(rd_float(S_FLOAT(12)) - 50.0f) < 1e-3f);
+    CHECK(rd_float(S_FLOAT(11)) > 50.0f);
+    CHECK(rd_float(S_FLOAT(13)) < 50.0f);
+}
+
+static void test_eeprom_image_header(void)
+{
+    static Img_t im;
+    memset(&im, 0, sizeof(im));
+    init_raw(&im, S_INT(0), 42U);
+    OP(&im, 2, VM_OP_NOP, 0, EN, 0, 0);
+    halt(&im, 2);
+    uint32_t len = build(&im);
+
+    /* Blank EEPROM */
+    PlcEepromHeader_t blank = { 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU };
+    CHECK_EQ(plc_img_hdr_check_meta(&blank), PLC_IMG_HDR_EMPTY);
+
+    /* New header: valid image passes */
+    PlcEepromHeader_t hdr;
+    plc_img_hdr_build(&hdr, im.buf, len);
+    CHECK(hdr.headerCrc32 != 0U);
+    CHECK_EQ(plc_img_hdr_check_meta(&hdr), PLC_IMG_HDR_OK_NEW);
+    CHECK_EQ(plc_img_hdr_verify_image(&hdr, im.buf, len), PLC_IMG_HDR_OK_NEW);
+
+    /* Tampering with the 72-byte MFLW header (e.g. E-stop config or thread offset) must fail! */
+    im.buf[32] ^= 0x01U;   /* estopConfig inside 72-byte header */
+    CHECK_EQ(plc_img_hdr_verify_image(&hdr, im.buf, len), PLC_IMG_HDR_ERR_IMG_CRC);
+    im.buf[32] ^= 0x01U;
+
+    /* Tampering with the payload must fail */
+    im.buf[len - 1U] ^= 0x80U;
+    CHECK_EQ(plc_img_hdr_verify_image(&hdr, im.buf, len), PLC_IMG_HDR_ERR_IMG_CRC);
+    im.buf[len - 1U] ^= 0x80U;
+
+    /* Tampering with the EEPROM header fields must fail */
+    hdr.imageSizeBytes ^= 4U;
+    CHECK_EQ(plc_img_hdr_check_meta(&hdr), PLC_IMG_HDR_ERR_HDR_CRC);
+    hdr.imageSizeBytes ^= 4U;
+    hdr.headerCrc32 ^= 1U;
+    CHECK_EQ(plc_img_hdr_check_meta(&hdr), PLC_IMG_HDR_ERR_HDR_CRC);
+
+    /* Clearing headerCrc32 on a new header must still fail (fullCrc != payloadCrc) */
+    hdr.headerCrc32 = 0U;
+    CHECK_EQ(plc_img_hdr_verify_image(&hdr, im.buf, len), PLC_IMG_HDR_ERR_IMG_CRC);
+
+    /* Legacy EEPROM header (headerCrc32 == 0, imageCrc32 == payloadCrc32) must be accepted */
+    PlcEepromHeader_t legacy = {
+        .magic          = PLC_IMG_HDR_MAGIC,
+        .imageSizeBytes = len,
+        .imageCrc32     = VM_CalcCrc32(&im.buf[VM_HEADER_SIZE_BYTES], len - VM_HEADER_SIZE_BYTES),
+        .headerCrc32    = 0U
+    };
+    CHECK_EQ(plc_img_hdr_check_meta(&legacy), PLC_IMG_HDR_OK_LEGACY);
+    CHECK_EQ(plc_img_hdr_verify_image(&legacy, im.buf, len), PLC_IMG_HDR_OK_LEGACY);
+
+    /* Corrupted legacy image or out-of-range legacy size must fail */
+    legacy.imageCrc32 ^= 1U;
+    CHECK_EQ(plc_img_hdr_verify_image(&legacy, im.buf, len), PLC_IMG_HDR_ERR_IMG_CRC);
+    legacy.imageCrc32 ^= 1U;
+    legacy.imageSizeBytes = VM_HEADER_SIZE_BYTES - 1U;
+    CHECK_EQ(plc_img_hdr_check_meta(&legacy), PLC_IMG_HDR_ERR_SIZE);
+}
+
 int main(void)
 {
     RUN(test_integer_edges);
@@ -392,5 +550,7 @@ int main(void)
     RUN(test_counters_are_integers);
     RUN(test_nan_does_not_stick);
     RUN(test_sensor_keeps_last_good);
+    RUN(test_pid_derivative_sign);
+    RUN(test_eeprom_image_header);
     return TEST_EXIT();
 }

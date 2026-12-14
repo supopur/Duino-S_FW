@@ -17,6 +17,7 @@
 #include "main.h"
 #include "modbus_rtu.h"
 #include "mqtt_pub.h"
+#include "plc_img_hdr.h"
 #include "rest_client.h"
 #include "rng.h"
 #include "rtc.h"
@@ -80,12 +81,8 @@ typedef struct {
     uint32_t version;
 } PlcEepromRetHeader_t;
 
-typedef struct {
-    uint32_t magic;
-    uint32_t imageSizeBytes;
-    uint32_t imageCrc32;
-    uint32_t reserved;
-} PlcEepromHeader_t;
+_Static_assert(PLC_IMG_HDR_MAGIC == PLC_HAL_EEPROM_MAGIC, "header magic mismatch");
+_Static_assert(sizeof(PlcEepromHeader_t) == 16U, "PlcEepromHeader_t size changed");
 
 typedef struct {
     uint32_t         magic;
@@ -161,6 +158,9 @@ __attribute__((section(".ccmram"))) static VmInstance_t   g_plc_hal_vm;
 __attribute__((section(".ccmram"))) static ProtInstance_t g_plc_hal_prot;
 __attribute__((section(".ccmram"))) static ProtInstance_t g_plc_hal_httpProt;
 static ProtInstance_t g_plc_hal_rs485Prot;
+static ProtInstance_t g_plc_hal_usbProt;
+static bool           g_plc_hal_ethMode = false;
+static char           g_plc_hal_usbSyncedPw[PROT_MAX_PASSWORD_BYTES + 1U];
 static uint8_t          *g_plc_hal_httpResp    = NULL;
 static uint16_t          g_plc_hal_httpRespLen = 0U;
 static volatile bool     g_plc_hal_flashBusy   = false;
@@ -173,6 +173,9 @@ static volatile bool     g_plc_hal_ready = false;
 static uint8_t           g_plc_hal_cdcRxBuf[PLC_HAL_CDC_RX_BUF_SIZE];
 static volatile uint16_t g_plc_hal_rxHead = 0U;
 static volatile uint16_t g_plc_hal_rxTail = 0U;
+static uint8_t           g_plc_hal_tcpRxBuf[PLC_HAL_CDC_RX_BUF_SIZE];
+static volatile uint16_t g_plc_hal_tcpRxHead = 0U;
+static volatile uint16_t g_plc_hal_tcpRxTail = 0U;
 static uint8_t           g_plc_hal_rs485RxBuf[PLC_HAL_RS485_RX_BUF_SIZE];
 static uint16_t          g_plc_hal_rs485RxTail = 0U;
 static ProtModbusMapEntry_t g_plc_hal_modbusMap[PROT_MAX_MODBUS_MAP_ENTRIES];
@@ -476,13 +479,17 @@ void PLC_HAL_MotionTimerIsr(void)
     const float dt = 1.0f / (float)PLC_MOTION_ISR_HZ;
     for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
         PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
-        if (ax->configured == 0U || ax->enabled == 0U || ax->busy == 0U) {
+        if (ax->configured == 0U) {
             continue;
         }
-
+        /* Always finish any active STEP high pulse first, even on the tick after the last step
+         * or if the axis was disabled/stopped, so STEP never idles high. */
         if (ax->kind == 1U && ax->stepPinState != 0U) {
             fast_dio_write(ax->pins[0], 0U);
             ax->stepPinState = 0U;
+        }
+        if (ax->enabled == 0U || ax->busy == 0U) {
+            continue;
         }
 
         int32_t stepDir = 1;
@@ -560,17 +567,17 @@ void PLC_HAL_MotionTimerIsr(void)
             ax->pos += stepDir;
             if (ax->ctrlMode == 0U && ax->targetSteps > 0) {
                 ax->targetSteps--;
-                if (ax->targetSteps == 0) {
+                if (ax->targetSteps == 0 && ax->kind == 0U) {
                     ax->busy = 0U;
                     ax->done = 1U;
                     ax->curSpeedHz = 0.0f;
-                    if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+                    if (ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
                 }
-            } else if (ax->ctrlMode == 1U && ax->pos == ax->targetSteps) {
+            } else if (ax->ctrlMode == 1U && ax->pos == ax->targetSteps && ax->kind == 0U) {
                 ax->busy = 0U;
                 ax->done = 1U;
                 ax->curSpeedHz = 0.0f;
-                if (ax->kind == 0U && ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
+                if (ax->holdTorque == 0U) { apply_coil_pattern(ax, 0U); }
             }
         }
     }
@@ -589,11 +596,16 @@ static bool hal_stepper_update(uint8_t axisIdx, uint8_t kind, uint8_t subMode, u
     PlcStepperAxis_t *ax = &g_plc_hal_steppers[axisIdx];
 
     if (ax->configured == 0U || ax->kind != kind || memcmp((const void *)ax->pins, p_pins5, 5U) != 0) {
+        if (ax->configured != 0U && ax->kind == 1U && ax->stepPinState != 0U) {
+            fast_dio_write(ax->pins[0], 0U);
+            ax->stepPinState = 0U;
+        }
         uint8_t nPins = (kind == 0U) ? 5U : 3U;
         for (uint8_t i = 0U; i < nPins; i++) {
             if (p_pins5[i] < PLC_DIO_MAX_INDEX && kDioMap[p_pins5[i]].p_port != NULL) {
                 ensure_dio_mode(p_pins5[i], DIO_MODE_OUTPUT);
-                fast_dio_write(p_pins5[i], 0U);
+                uint8_t initVal = (kind == 1U && i == 2U && (subMode & 0x01U) != 0U) ? 1U : 0U;
+                fast_dio_write(p_pins5[i], initVal);
             }
         }
         __disable_irq();
@@ -628,9 +640,15 @@ static bool hal_stepper_update(uint8_t axisIdx, uint8_t kind, uint8_t subMode, u
     }
 
     if (enabled == 0U || pinErr) {
+        __disable_irq();
         ax->enabled = 0U;
         ax->busy = 0U;
         ax->curSpeedHz = 0.0f;
+        if (kind == 1U && ax->stepPinState != 0U) {
+            fast_dio_write(ax->pins[0], 0U);
+            ax->stepPinState = 0U;
+        }
+        __enable_irq();
         if (kind == 0U) {
             apply_coil_pattern(ax, 0U);
         } else if (ax->pins[2] < PLC_DIO_MAX_INDEX) {
@@ -649,21 +667,35 @@ static bool hal_stepper_update(uint8_t axisIdx, uint8_t kind, uint8_t subMode, u
 
         if (ctrlMode == 2U) {
             /* Velocity mode */
+            __disable_irq();
             ax->relSign = (dir != 0U) ? -1 : 1;
             ax->busy    = (run != 0U && ax->targetSpeedHz > 0.0f) ? 1U : 0U;
             ax->done    = 0U;
+            if (ax->busy == 0U) {
+                ax->curSpeedHz = 0.0f;
+                if (kind == 1U && ax->stepPinState != 0U) {
+                    fast_dio_write(ax->pins[0], 0U);
+                    ax->stepPinState = 0U;
+                }
+            }
+            __enable_irq();
         } else if (ctrlMode == 1U) {
             /* Absolute position mode: 64-bit target and pos are shared with the TIM5 ISR */
             __disable_irq();
             ax->targetSteps = target;
             bool atTarget   = (ax->pos == target);
-            __enable_irq();
             if (run != 0U && !atTarget && ax->targetSpeedHz > 0.0f) {
                 ax->busy = 1U;
                 ax->done = 0U;
-            } else if (run == 0U) {
-                ax->busy = 0U;
+            } else if (run == 0U || ax->targetSpeedHz <= 0.0f) {
+                ax->busy       = 0U;
+                ax->curSpeedHz = 0.0f;
+                if (kind == 1U && ax->stepPinState != 0U) {
+                    fast_dio_write(ax->pins[0], 0U);
+                    ax->stepPinState = 0U;
+                }
             }
+            __enable_irq();
         } else {
             /* Relative steps on rising edge of Run */
             if (run != 0U && ax->prevRun == 0U && target != 0 && ax->targetSpeedHz > 0.0f) {
@@ -1551,10 +1583,25 @@ static uint64_t hal_retentive_read(uint16_t paramId)
     return g_plc_hal_retRam[paramId];
 }
 
+// tcpip_thread: push received TCP bytes into the dedicated TCP RX ring.
+static void tcp_rx_push(const uint8_t *p_data, uint32_t lenBytes)
+{
+    if (p_data == NULL) {
+        return;
+    }
+    for (uint32_t i = 0U; i < lenBytes; i++) {
+        uint16_t nextHead = (uint16_t)((g_plc_hal_tcpRxHead + 1U) % PLC_HAL_CDC_RX_BUF_SIZE);
+        if (nextHead != g_plc_hal_tcpRxTail) {
+            g_plc_hal_tcpRxBuf[g_plc_hal_tcpRxHead] = p_data[i];
+            g_plc_hal_tcpRxHead = nextHead;
+        }
+    }
+}
+
 // tcpip_thread: the MaraProt session ends with the connection. PLC_HAL_PollProtocol applies it.
 static void tcp_mark_session_reset(void)
 {
-    g_plc_hal_tcpResetHead    = g_plc_hal_rxHead;
+    g_plc_hal_tcpResetHead    = g_plc_hal_tcpRxHead;
     g_plc_hal_tcpSessionReset = true;
 }
 
@@ -1575,7 +1622,7 @@ static err_t tcp_on_recv(void *arg, struct tcp_pcb *tpcb, struct pbuf *p, err_t 
         return err;
     }
     for (struct pbuf *q = p; q != NULL; q = q->next) {
-        PLC_HAL_CdcRxPush((const uint8_t *)q->payload, q->len);
+        tcp_rx_push((const uint8_t *)q->payload, q->len);
     }
     tcp_recved(tpcb, p->tot_len);
     pbuf_free(p);
@@ -2796,6 +2843,14 @@ static void enter_rom_dfu(void)
 /* Set in main() from RCC_CSR before the reset flags are cleared. */
 extern volatile uint8_t plc_boot_iwdg_reset;
 
+static void boot_set_program_fault(VmStatus_t err)
+{
+    g_plc_hal_vm.hasValidImage = false;
+    g_plc_hal_vm.lastFaultCode = err;
+    g_plc_hal_vm.lastFaultPc   = 0U;
+    g_plc_hal_vm.runState      = VM_STATE_FAULT;
+}
+
 static void load_saved_program_from_eeprom(void)
 {
     if (!g_plc_hal_eepromReady) {
@@ -2806,26 +2861,42 @@ static void load_saved_program_from_eeprom(void)
     if (BL24C256A_READ_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_HDR_ADDR, &hdr) != BL24C256A_OK) {
         return;
     }
-    if (hdr.magic != PLC_HAL_EEPROM_MAGIC ||
-        hdr.imageSizeBytes < VM_HEADER_SIZE_BYTES ||
-        hdr.imageSizeBytes > VM_MAX_IMAGE_BYTES) {
+
+    PlcImgHdrStatus_t meta = plc_img_hdr_check_meta(&hdr);
+    if (meta == PLC_IMG_HDR_EMPTY) {
+        return;
+    }
+    if (meta != PLC_IMG_HDR_OK_NEW && meta != PLC_IMG_HDR_OK_LEGACY) {
+        boot_set_program_fault(VM_ERR_BAD_CRC);
         return;
     }
 
     if (BL24C256A_Read(&g_plc_hal_eeprom,
                        PLC_HAL_EEPROM_IMG_ADDR,
                        g_plc_hal_vm.imageBuf,
-                       hdr.imageSizeBytes) == BL24C256A_OK) {
-        if (VM_LoadImage(&g_plc_hal_vm, g_plc_hal_vm.imageBuf, hdr.imageSizeBytes) == VM_OK) {
-            if (plc_boot_iwdg_reset != 0U) {
-                /* The watchdog fired (a hung task or a scan that starved the others): stay
-                 * STOPPED so the IDE can connect instead of looping through resets. */
-                g_plc_hal_vm.lastFaultCode = VM_ERR_WATCHDOG;
-            } else {
-                VM_SetState(&g_plc_hal_vm,
-                            (g_plc_hal_unitConfig.bootMode != 0U) ? VM_STATE_STOPPED : VM_STATE_RUNNING);
-            }
-        }
+                       hdr.imageSizeBytes) != BL24C256A_OK) {
+        boot_set_program_fault(VM_ERR_BAD_CRC);
+        return;
+    }
+
+    if (plc_img_hdr_verify_image(&hdr, g_plc_hal_vm.imageBuf, hdr.imageSizeBytes) != meta) {
+        boot_set_program_fault(VM_ERR_BAD_CRC);
+        return;
+    }
+
+    VmStatus_t loadSt = VM_LoadImage(&g_plc_hal_vm, g_plc_hal_vm.imageBuf, hdr.imageSizeBytes);
+    if (loadSt != VM_OK) {
+        boot_set_program_fault(loadSt);
+        return;
+    }
+
+    if (plc_boot_iwdg_reset != 0U) {
+        /* The watchdog fired (a hung task or a scan that starved the others): stay
+         * STOPPED so the IDE can connect instead of looping through resets. */
+        g_plc_hal_vm.lastFaultCode = VM_ERR_WATCHDOG;
+    } else {
+        VM_SetState(&g_plc_hal_vm,
+                    (g_plc_hal_unitConfig.bootMode != 0U) ? VM_STATE_STOPPED : VM_STATE_RUNNING);
     }
 }
 
@@ -3485,6 +3556,7 @@ bool PLC_HAL_Init(void)
     MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);
 
     bool ethMode = PLC_HAL_IsEthMode();
+    g_plc_hal_ethMode = ethMode;
     if (ethMode) {
         g_plc_hal_tcpTxSem = osSemaphoreNew(1U, 0U, NULL);
         tcpip_callback(tcp_server_init_cb, NULL);
@@ -3523,6 +3595,7 @@ bool PLC_HAL_Init(void)
         g_plc_hal_prot.unitConfig = g_plc_hal_unitConfig;
     }
 
+    bool usbOk = true;
     if (ethMode) {
         ProtTransport_t httpTransport = transport;
         httpTransport.kind    = PROT_TRANSPORT_TCP_IP;
@@ -3530,6 +3603,18 @@ bool PLC_HAL_Init(void)
         if (PROT_Init(&g_plc_hal_httpProt, &g_plc_hal_vm, &httpTransport)) {
             HTTP_Server_Init();
         }
+
+        /* Keep a separate MaraProt session for USB CDC in Ethernet mode so USB replies
+         * always go to USB CDC without colliding with TCP framing or auth state. */
+        ProtTransport_t usbTransport = transport;
+        usbTransport.kind      = PROT_TRANSPORT_USB_CDC;
+        usbTransport.tx_send   = cdc_tx_send;
+        usbTransport.enter_dfu = enter_rom_dfu;
+        usbOk = PROT_Init(&g_plc_hal_usbProt, &g_plc_hal_vm, &usbTransport);
+        if (usbOk) {
+            g_plc_hal_usbProt.unitConfig = g_plc_hal_unitConfig;
+        }
+        memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
     }
 
     ProtTransport_t rs485Transport = transport;
@@ -3543,7 +3628,7 @@ bool PLC_HAL_Init(void)
         start_rs485_rx_dma();
     }
 
-    g_plc_hal_ready = ok && rs485Ok;
+    g_plc_hal_ready = ok && usbOk && rs485Ok;
     return g_plc_hal_ready;
 }
 
@@ -3571,7 +3656,7 @@ static void tcp_apply_session_reset(void)
     __disable_irq();
     bool pending = g_plc_hal_tcpSessionReset;
     if (pending) {
-        g_plc_hal_rxTail          = g_plc_hal_tcpResetHead;
+        g_plc_hal_tcpRxTail       = g_plc_hal_tcpResetHead;
         g_plc_hal_tcpSessionReset = false;
     }
     __set_PRIMASK(primask);
@@ -3606,22 +3691,47 @@ void PLC_HAL_PollProtocol(void)
         rs485_apply_uart_config();
     }
 
-    tcp_apply_session_reset();
+    if (g_plc_hal_ethMode) {
+        tcp_apply_session_reset();
+        PROT_Poll(&g_plc_hal_usbProt);
+    }
     PROT_Poll(&g_plc_hal_prot);
     PROT_Poll(&g_plc_hal_rs485Prot);
 
-    bool prevUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
+    bool prevUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive ||
+                      (g_plc_hal_ethMode && g_plc_hal_usbProt.uploadActive);
 
-    while (g_plc_hal_rxTail != g_plc_hal_rxHead) {
-        // Checked after the head was read: a byte pushed after an accept is never fed
-        // to the old session.
-        if (g_plc_hal_tcpSessionReset) {
-            tcp_apply_session_reset();
-            continue;
+    ProtInstance_t *p_cdcProt = g_plc_hal_ethMode ? &g_plc_hal_usbProt : &g_plc_hal_prot;
+    if (g_plc_hal_ethMode) {
+        if (strncmp(g_plc_hal_usbSyncedPw, g_plc_hal_password, PROT_MAX_PASSWORD_BYTES) != 0) {
+            sync_prot_unit_config(&g_plc_hal_usbProt);
+            PROT_Logout(&g_plc_hal_usbProt);
+            memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
+        } else {
+            g_plc_hal_usbProt.unitConfig          = g_plc_hal_unitConfig;
+            g_plc_hal_usbProt.transport.stationId = g_plc_hal_unitConfig.stationId;
         }
+    }
+    while (g_plc_hal_rxTail != g_plc_hal_rxHead) {
         uint8_t byte = g_plc_hal_cdcRxBuf[g_plc_hal_rxTail];
         g_plc_hal_rxTail = (uint16_t)((g_plc_hal_rxTail + 1U) % PLC_HAL_CDC_RX_BUF_SIZE);
-        PROT_FeedByte(&g_plc_hal_prot, byte);
+        PROT_FeedByte(p_cdcProt, byte);
+    }
+    if (g_plc_hal_ethMode) {
+        /* If USB CDC itself saved a new password, keep it logged in without triggering logout above. */
+        memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
+
+        while (g_plc_hal_tcpRxTail != g_plc_hal_tcpRxHead) {
+            // Checked after the head was read: a byte pushed after an accept is never fed
+            // to the old session.
+            if (g_plc_hal_tcpSessionReset) {
+                tcp_apply_session_reset();
+                continue;
+            }
+            uint8_t byte = g_plc_hal_tcpRxBuf[g_plc_hal_tcpRxTail];
+            g_plc_hal_tcpRxTail = (uint16_t)((g_plc_hal_tcpRxTail + 1U) % PLC_HAL_CDC_RX_BUF_SIZE);
+            PROT_FeedByte(&g_plc_hal_prot, byte);
+        }
     }
 
     if (huart3.hdmarx != NULL) {
@@ -3640,7 +3750,8 @@ void PLC_HAL_PollProtocol(void)
         }
     }
 
-    bool currUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
+    bool currUpload = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive ||
+                      (g_plc_hal_ethMode && g_plc_hal_usbProt.uploadActive);
 
     // If an upload just committed successfully, release the old program's pins
     if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage) {
@@ -3653,14 +3764,10 @@ void PLC_HAL_PollProtocol(void)
         g_plc_hal_safeOutputsApplied = false;
         reset_shield_peripherals();
     }
-    // ...and persist the EEPROM header
+    // ...and persist the EEPROM header (headerCrc32 + full-image CRC32 covering the 72B header)
     if (prevUpload && !currUpload && g_plc_hal_vm.hasValidImage && g_plc_hal_eepromReady) {
-        PlcEepromHeader_t hdr = {
-            .magic          = PLC_HAL_EEPROM_MAGIC,
-            .imageSizeBytes = g_plc_hal_vm.imageSizeBytes,
-            .imageCrc32     = g_plc_hal_vm.header.payloadCrc32,
-            .reserved       = 0U
-        };
+        PlcEepromHeader_t hdr;
+        plc_img_hdr_build(&hdr, g_plc_hal_vm.imageBuf, g_plc_hal_vm.imageSizeBytes);
         eeprom_lock();
         if (BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_HDR_ADDR, &hdr) != BL24C256A_OK) {
             recover_i2c1();
@@ -3769,7 +3876,8 @@ void PLC_HAL_StepVmTick(uint32_t tick5msCount)
     }
 
     VmRunState_t st = VM_GetState(&g_plc_hal_vm);
-    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
+    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive ||
+                        (g_plc_hal_ethMode && g_plc_hal_usbProt.uploadActive);
     if (uploadActive) {
         /* The VM is stopped for an upload that may be abandoned: hold every output off
          * whatever safeOutputsOnStop says, and keep the status LEDs current. */
@@ -3834,7 +3942,8 @@ void PLC_HAL_StepVmTick(uint32_t tick5msCount)
 
 void PLC_HAL_StepCommIo(void)
 {
-    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive;
+    bool uploadActive = g_plc_hal_prot.uploadActive || g_plc_hal_rs485Prot.uploadActive ||
+                        (g_plc_hal_ethMode && g_plc_hal_usbProt.uploadActive);
     if (!g_plc_hal_ready || uploadActive) {
         return;
     }

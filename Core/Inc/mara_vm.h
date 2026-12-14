@@ -269,7 +269,7 @@ typedef struct {
     uint8_t        estopActive;
     uint16_t       estopMask;
     uint32_t       scanCount;
-    uint32_t       threadSteps[VM_THREAD_COUNT];   /* per-thread steps since load/reset (saturating) */
+    uint32_t       threadSteps[VM_THREAD_COUNT];   /* per-thread steps since load/reset (bit 31 latched on wrap) */
     uint32_t       threadActual_us[VM_THREAD_COUNT];
     uint32_t       imageSizeBytes;
     VmImageHeader_t header;
