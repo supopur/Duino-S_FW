@@ -177,7 +177,6 @@ __attribute__((section(".ccmram"))) static ProtInstance_t g_plc_hal_httpProt;
 static ProtInstance_t g_plc_hal_rs485Prot;
 static ProtInstance_t g_plc_hal_usbProt;
 static bool           g_plc_hal_ethMode = false;
-static char           g_plc_hal_usbSyncedPw[PROT_MAX_PASSWORD_BYTES + 1U];
 static uint8_t          *g_plc_hal_httpResp    = NULL;
 static uint16_t          g_plc_hal_httpRespLen = 0U;
 static volatile bool     g_plc_hal_flashBusy   = false;
@@ -3400,6 +3399,24 @@ static void sync_prot_unit_config(ProtInstance_t *p_prot)
     p_prot->authRequired = (p_prot->password[0] != '\0');
 }
 
+/* Every session-carrying instance gets the new config; a password change ends their sessions.
+ * PROT_Logout spares the instance whose request is being handled (it stays logged in). */
+static void sync_all_prot_sessions(bool pwChanged)
+{
+    sync_prot_unit_config(&g_plc_hal_prot);
+    sync_prot_unit_config(&g_plc_hal_rs485Prot);
+    if (g_plc_hal_ethMode) {
+        sync_prot_unit_config(&g_plc_hal_usbProt);
+    }
+    if (pwChanged) {
+        PROT_Logout(&g_plc_hal_prot);
+        PROT_Logout(&g_plc_hal_rs485Prot);
+        if (g_plc_hal_ethMode) {
+            PROT_Logout(&g_plc_hal_usbProt);
+        }
+    }
+}
+
 static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_password)
 {
     if (p_cfg == NULL) {
@@ -3421,14 +3438,9 @@ static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
         g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
     }
 
-    sync_prot_unit_config(&g_plc_hal_prot);
-    sync_prot_unit_config(&g_plc_hal_rs485Prot);
-    if (pwChanged) {
-        // A new, changed or cleared password ends every session (the caller keeps its own,
-        // see handle_unit_config_set). The HTTP instance has no session to end.
-        PROT_Logout(&g_plc_hal_prot);
-        PROT_Logout(&g_plc_hal_rs485Prot);
-    }
+    // A new, changed or cleared password ends every session (the caller keeps its own).
+    // The HTTP instance has no session to end.
+    sync_all_prot_sessions(pwChanged);
     // Over RS485 the reply to this request may still be on the wire: re-init after it.
     g_plc_hal_rs485CfgPending = true;
     SNTP_Client_Configure(g_plc_hal_unitConfig.ntpEnabled != 0U,
@@ -3488,12 +3500,7 @@ static bool hal_unit_config_ext_saved(const ProtUnitConfigExt_t *p_ext,
         g_plc_hal_operatorPin[PROT_MAX_PIN_BYTES] = '\0';
     }
 
-    sync_prot_unit_config(&g_plc_hal_prot);
-    sync_prot_unit_config(&g_plc_hal_rs485Prot);
-    if (pwChanged) {
-        PROT_Logout(&g_plc_hal_prot);
-        PROT_Logout(&g_plc_hal_rs485Prot);
-    }
+    sync_all_prot_sessions(pwChanged);
 
     bool saved = true;
     if (changePw) {
@@ -3772,9 +3779,8 @@ bool PLC_HAL_Init(void)
         usbTransport.enter_dfu = enter_rom_dfu;
         usbOk = PROT_Init(&g_plc_hal_usbProt, &g_plc_hal_vm, &usbTransport);
         if (usbOk) {
-            g_plc_hal_usbProt.unitConfig = g_plc_hal_unitConfig;
+            sync_prot_unit_config(&g_plc_hal_usbProt);   /* password too: USB needs a login */
         }
-        memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
     }
 
     ProtTransport_t rs485Transport = transport;
@@ -3862,25 +3868,12 @@ void PLC_HAL_PollProtocol(void)
                       (g_plc_hal_ethMode && g_plc_hal_usbProt.uploadActive);
 
     ProtInstance_t *p_cdcProt = g_plc_hal_ethMode ? &g_plc_hal_usbProt : &g_plc_hal_prot;
-    if (g_plc_hal_ethMode) {
-        if (strncmp(g_plc_hal_usbSyncedPw, g_plc_hal_password, PROT_MAX_PASSWORD_BYTES) != 0) {
-            sync_prot_unit_config(&g_plc_hal_usbProt);
-            PROT_Logout(&g_plc_hal_usbProt);
-            memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
-        } else {
-            g_plc_hal_usbProt.unitConfig          = g_plc_hal_unitConfig;
-            g_plc_hal_usbProt.transport.stationId = g_plc_hal_unitConfig.stationId;
-        }
-    }
     while (g_plc_hal_rxTail != g_plc_hal_rxHead) {
         uint8_t byte = g_plc_hal_cdcRxBuf[g_plc_hal_rxTail];
         g_plc_hal_rxTail = (uint16_t)((g_plc_hal_rxTail + 1U) % PLC_HAL_CDC_RX_BUF_SIZE);
         PROT_FeedByte(p_cdcProt, byte);
     }
     if (g_plc_hal_ethMode) {
-        /* If USB CDC itself saved a new password, keep it logged in without triggering logout above. */
-        memcpy(g_plc_hal_usbSyncedPw, g_plc_hal_password, sizeof(g_plc_hal_usbSyncedPw));
-
         while (g_plc_hal_tcpRxTail != g_plc_hal_tcpRxHead) {
             // Checked after the head was read: a byte pushed after an accept is never fed
             // to the old session.
