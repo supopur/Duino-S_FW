@@ -39,13 +39,18 @@ static void sim_run(Sim_t *s, uint32_t ms)
     }
 }
 
-/* Run until the watchdog resets the PHY (fails the test after 2 minutes instead of hanging). */
-static bool sim_until_reset(Sim_t *s)
+/* Run until the watchdog resets the PHY (fails the test after maxMs instead of hanging). */
+static bool sim_until_reset_ms(Sim_t *s, uint32_t maxMs)
 {
     int r = s->resets;
-    for (uint32_t t = 0; t < 120000U && s->resets == r; t += 100U) { sim_run(s, 100); }
+    for (uint32_t t = 0; t < maxMs && s->resets == r; t += 100U) { sim_run(s, 100); }
     CHECK(s->resets != r);
     return s->resets != r;
+}
+
+static bool sim_until_reset(Sim_t *s)
+{
+    return sim_until_reset_ms(s, 120000U);
 }
 
 /* ------------------------------------------------------------------ state machine */
@@ -84,21 +89,27 @@ static void test_probe_schedule_then_reset_at_3s(void)
     CHECK_EQ(probesAt[3], 2500);
 }
 
-/* PHY stays broken: deadlines 3, 6, 12, 24, 30, 30 s after each link-up. */
-static void test_backoff_doubles_and_caps(void)
+/* RX-alive with unanswered probes: doubles 3..48 s, one rare 10 min retry, then stops. */
+static void test_rx_alive_backoff_and_stop(void)
 {
     Sim_t s; sim_init(&s, 0);
     s.chatter = true;           /* frames arrive, our probes go unanswered */
-    const uint32_t expect[] = { 3000, 6000, 12000, 24000, 30000, 30000, 30000 };
+    const uint32_t expect[] = { 3000, 6000, 12000, 24000, 48000, 600000 };
     for (unsigned i = 0; i < sizeof(expect) / sizeof(expect[0]); i++) {
         s.link = true;          /* PHY relinks right after each reset */
         sim_run(&s, 100);
         uint32_t up = s.now;
-        (void)sim_until_reset(&s);
+        (void)sim_until_reset_ms(&s, expect[i] + 5000U);
         CHECK_EQ(s.lastResetAt - up, expect[i]);
         sim_run(&s, 2000);      /* link down for 2 s while the PHY renegotiates */
     }
-    CHECK_EQ(s.wd.totalResets, 7);
+    CHECK_EQ(s.wd.totalResets, ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    CHECK_EQ(s.wd.attempt, ETH_WD_RXALIVE_MAX_ATTEMPTS);
+
+    /* Stopped: stays silent (no resets) for an hour even though probes are still unanswered. */
+    s.link = true;
+    sim_run(&s, 3600000U);
+    CHECK_EQ(s.resets, (int)ETH_WD_RXALIVE_MAX_ATTEMPTS);
 }
 
 static void test_success_after_resets_clears_backoff(void)
@@ -204,22 +215,101 @@ static void test_rx_dead_fast_then_backoff(void)
     CHECK_EQ(s.lastResetAt - up, ETH_WD_FIRST_DEADLINE_MS);
 }
 
-/* Gateway switched off, LAN otherwise fine: back-off keeps the PLC reachable most of the time. */
+/* Gateway absent on an idle LAN: backs off to max 1 reset per 10 min, then stops. */
 static void test_dead_gateway_outage_share_is_small(void)
 {
     Sim_t s; sim_init(&s, 0);
     s.chatter = true;
     uint32_t downMs = 0, t0 = s.now;
+    int resetsMin10to20 = 0, resetsMin20to40 = 0;
     s.link = true;
-    for (int i = 0; i < 6000; i++) {           /* 10 minutes */
+    for (int i = 0; i < 24000; i++) {          /* 40 minutes */
         bool wasLink = s.link;
+        int prevResets = s.resets;
         sim_run(&s, 100);
         if (!wasLink) { downMs += 100U; }
+        if (s.resets != prevResets) {
+            uint32_t elapsed = s.now - t0;
+            if (elapsed > 600000U && elapsed <= 1200000U) { resetsMin10to20++; }
+            if (elapsed > 1200000U) { resetsMin20to40++; }
+        }
         if (!s.link && (s.now - s.lastResetAt) >= 2500U) { s.link = true; }  /* relink 2.5 s */
     }
     double share = (double)downMs / (double)(s.now - t0);
-    printf("    dead gateway: %d PHY resets in 10 min, link down %.1f%% of the time\n", s.resets, share * 100.0);
-    CHECK(share < 0.12);
+    printf("    dead gateway: %d PHY resets in 40 min, link down %.2f%% of the time\n", s.resets, share * 100.0);
+    CHECK_EQ(s.resets, (int)ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    CHECK(resetsMin10to20 <= 1);               /* at most 1 reset per 10 min once backed off */
+    CHECK_EQ(resetsMin20to40, 0);              /* stopped completely after ~15 min */
+    CHECK(share < 0.01);
+}
+
+/* Absent gateway stops resets; when the gateway later comes back, probes prove the link. */
+static void test_absent_gateway_stops_then_gateway_returns(void)
+{
+    Sim_t s; sim_init(&s, 0);
+    s.chatter = true;
+    s.link = true;
+    for (int i = 0; i < 18000; i++) {          /* 30 minutes with absent gateway */
+        sim_run(&s, 100);
+        if (!s.link && (s.now - s.lastResetAt) >= 2000U) { s.link = true; }
+    }
+    CHECK_EQ(s.resets, (int)ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    CHECK_EQ(s.wd.attempt, ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    CHECK(!s.wd.proven);
+
+    /* Gateway comes online: watchdog is still probing and proves TX on the reply. */
+    int probesBefore = s.probes;
+    sim_run(&s, 1500);
+    CHECK(s.probes > probesBefore);
+    s.proof++; s.rx++;
+    sim_run(&s, 100);
+    CHECK(s.wd.proven);
+    CHECK_EQ(s.wd.attempt, 0);
+    sim_run(&s, 60000);
+    CHECK_EQ(s.resets, (int)ETH_WD_RXALIVE_MAX_ATTEMPTS);
+}
+
+/* After stopping on an absent gateway, a cable replug resets back-off to fresh 3 s recovery. */
+static void test_cable_replug_resets_backoff_after_stop(void)
+{
+    Sim_t s; sim_init(&s, 0);
+    s.chatter = true;
+    s.link = true;
+    for (int i = 0; i < 18000; i++) {          /* exhaust all RX-alive reset attempts */
+        sim_run(&s, 100);
+        if (!s.link && (s.now - s.lastResetAt) >= 2000U) { s.link = true; }
+    }
+    CHECK_EQ(s.wd.attempt, ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    int resetsBefore = s.resets;
+
+    /* Unplug cable and plug into a different port/LAN: back-off resets to 0. */
+    s.link = false;
+    sim_run(&s, 1000);
+    CHECK_EQ(s.wd.attempt, 0);
+    s.link = true;
+    sim_run(&s, 100);
+    uint32_t up = s.now;
+    (void)sim_until_reset(&s);
+    CHECK_EQ(s.resets, resetsBefore + 1);
+    CHECK_EQ(s.lastResetAt - up, ETH_WD_FIRST_DEADLINE_MS);
+}
+
+/* Stopped RX-alive state survives 32-bit tick wraparound without spurious resets. */
+static void test_rx_alive_stopped_wraparound(void)
+{
+    Sim_t s; sim_init(&s, 0xFFFFFFFFU - 950000U);
+    s.chatter = true;
+    s.link = true;
+    for (int i = 0; i < 9000; i++) {           /* ~15 min up to near 0xFFFFFFFF */
+        sim_run(&s, 100);
+        if (!s.link && (s.now - s.lastResetAt) >= 2000U) { s.link = true; }
+    }
+    CHECK_EQ(s.wd.attempt, ETH_WD_RXALIVE_MAX_ATTEMPTS);
+    int resetsAtWrap = s.resets;
+    int probesBefore = s.probes;
+    sim_run(&s, 120000U);                      /* crosses 0xFFFFFFFF -> 0 */
+    CHECK_EQ(s.resets, resetsAtWrap);
+    CHECK(s.probes >= probesBefore + 100);     /* probes keep ticking across wrap */
 }
 
 /* No link at all (PHY stuck, or no cable): a PHY reset every 10 s, never ARP probes. */
@@ -400,13 +490,16 @@ int main(void)
 {
     RUN(test_proven_link_never_resets);
     RUN(test_probe_schedule_then_reset_at_3s);
-    RUN(test_backoff_doubles_and_caps);
+    RUN(test_rx_alive_backoff_and_stop);
     RUN(test_success_after_resets_clears_backoff);
     RUN(test_cable_pull_resets_backoff);
     RUN(test_long_outage_after_reset_counts_as_replug);
     RUN(test_unicast_is_proof_only_without_gateway);
     RUN(test_rx_dead_fast_then_backoff);
     RUN(test_dead_gateway_outage_share_is_small);
+    RUN(test_absent_gateway_stops_then_gateway_returns);
+    RUN(test_cable_replug_resets_backoff_after_stop);
+    RUN(test_rx_alive_stopped_wraparound);
     RUN(test_link_down_resets_every_10s);
     RUN(test_plug_in_after_long_unplugged);
     RUN(test_tick_wraparound);
