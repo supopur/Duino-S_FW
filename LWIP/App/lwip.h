@@ -50,6 +50,7 @@ extern ETH_HandleTypeDef heth;
 /* LWIP init function */
 void MX_LWIP_Init(void);
 void LWIP_ApplyUnitConfig(void);
+void LWIP_ApplyDnsConfig(void);
 
 #if !WITH_RTOS
 /* USER CODE BEGIN 1 */

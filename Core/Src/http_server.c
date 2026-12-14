@@ -1,20 +1,26 @@
 // Lightweight raw-LwIP HTTP/1.1 server.
 //
 //   GET  /          Web HMI from flash sector 7 (or a built-in placeholder page)
+//   GET  /api/nonce Issue a single-use 16-byte nonce for X-Admin-Auth (valid 30 s)
 //   POST /api/mara  One binary MaraProt frame in, one frame out
-//   POST /api/hmi   Replace the Web HMI stored in sector 7
+//   POST /api/hmi   Replace the Web HMI stored in sector 7 (requires X-Admin-Auth)
 //
 // Sockets are parsed and written in tcpip_thread. Anything touching the VM or flash is queued
 // as a per-connection job and executed by HTTP_Server_Poll() in the protocol task, the same
 // context that already serves MaraProt over USB/TCP.
 //
-// Access control: read-only MaraProt opcodes are open. Writes and HMI upload need the unit
-// password in the X-Hmi-Pin header. The header is mandatory even with an empty password so that
-// a foreign web page cannot post to the PLC without a CORS preflight (which is never granted).
+// Access control: read-only MaraProt opcodes are open. SLOT_WRITE_BATCH needs the operator
+// PIN (or admin password when no PIN is set) in X-Hmi-Pin (or X-Admin-Auth). The header is
+// mandatory even with an empty password so that a foreign web page cannot post to the PLC
+// without a CORS preflight (which is never granted). Admin operations (VM_CONTROL, RTC_SET,
+// UNIT_CONFIG_SET, MODBUS_MAP_SET, POST /api/hmi) require X-Admin-Auth with a fresh nonce
+// from GET /api/nonce; clear-text admin passwords in X-Hmi-Pin never grant admin rights.
 // POSTs must also carry a Host header naming this unit (IP, hostname, hostname.local or the
 // NetBIOS name), so a DNS-rebinding page, which is same-origin, still cannot reach the API.
 
 #include "http_server.h"
+#include "http_auth.h"
+#include "mara_crypto.h"
 #include "net_parse.h"
 #include "num_fmt.h"
 #include "iwdg.h"
@@ -30,7 +36,7 @@
 #include <string.h>
 #include <strings.h>
 
-#define HTTP_LINE_BYTES          128U
+#define HTTP_LINE_BYTES          160U
 #define HTTP_HDR_BYTES           208U
 #define HTTP_MAX_HEADER_TOTAL    2048U
 #define HTTP_BODY_BYTES          PROT_MAX_FRAME_BYTES   /* multiple of 4 for flash words */
@@ -71,6 +77,7 @@ typedef enum {
 typedef enum {
     ROUTE_NONE = 0,
     ROUTE_PAGE,
+    ROUTE_NONCE,
     ROUTE_MARA,
     ROUTE_HMI
 } HttpRoute_t;
@@ -87,6 +94,8 @@ typedef struct {
     bool             isPost;
     bool             closeAfter;
     bool             havePin;
+    bool             haveAdminAuth;
+    bool             adminAuthMalformed;
     bool             finReceived;
     bool             streamsFlash;
     bool             uploadGzip;
@@ -104,6 +113,8 @@ typedef struct {
     uint32_t         drainRemaining;
     const uint8_t   *p_tx;
     uint32_t         txRemaining;
+    uint8_t          adminNonce[HTTP_AUTH_NONCE_BYTES];
+    uint8_t          adminMac[HTTP_AUTH_MAC_BYTES];
     char             pin[PROT_MAX_PASSWORD_BYTES + 2U];
     char             line[HTTP_LINE_BYTES];
     char             hdr[HTTP_HDR_BYTES];
@@ -113,6 +124,8 @@ typedef struct {
 static HttpConn_t      g_http_conns[HTTP_MAX_CONNS];
 static struct tcp_pcb *g_http_listenPcb;
 static HttpConn_t     *g_http_uploadConn;
+static MaraSha256_t    g_http_uploadSha;
+static HttpNonceTable_t g_http_nonces;
 static volatile bool   g_http_ready;
 static bool            g_http_hmiValid;
 
@@ -265,20 +278,24 @@ static void conn_reset_request(HttpConn_t *p_c)
     p_c->route          = ROUTE_NONE;
     p_c->isGet          = false;
     p_c->isPost         = false;
-    p_c->closeAfter     = false;
-    p_c->havePin        = false;
-    p_c->hostOk         = false;
-    p_c->streamsFlash   = false;
-    p_c->reqSec         = 0U;
-    p_c->headerTotal    = 0U;
-    p_c->lineLen        = 0U;
-    p_c->bodyLen        = 0U;
-    p_c->contentLen     = 0U;
-    p_c->bodyReceived   = 0U;
-    p_c->flashOffset    = 0U;
-    p_c->drainRemaining = 0U;
-    p_c->pin[0]         = '\0';
-    p_c->state          = HC_REQ_LINE;
+    p_c->closeAfter         = false;
+    p_c->havePin            = false;
+    p_c->haveAdminAuth      = false;
+    p_c->adminAuthMalformed = false;
+    p_c->hostOk             = false;
+    p_c->streamsFlash       = false;
+    p_c->reqSec             = 0U;
+    p_c->headerTotal        = 0U;
+    p_c->lineLen            = 0U;
+    p_c->bodyLen            = 0U;
+    p_c->contentLen         = 0U;
+    p_c->bodyReceived       = 0U;
+    p_c->flashOffset        = 0U;
+    p_c->drainRemaining     = 0U;
+    p_c->pin[0]             = '\0';
+    memset(p_c->adminNonce, 0, sizeof(p_c->adminNonce));
+    memset(p_c->adminMac, 0, sizeof(p_c->adminMac));
+    p_c->state              = HC_REQ_LINE;
 }
 
 static void conn_consume(HttpConn_t *p_c, uint16_t lenBytes)
@@ -387,28 +404,98 @@ static HttpPinClient_t *pin_client(uint32_t ip, uint32_t nowMs)
     return p_victim;
 }
 
+static HttpPinClient_t *conn_client_slot(HttpConn_t *p_c, uint32_t nowMs)
+{
+    uint32_t ip = ip4_addr_get_u32(ip_2_ip4(&p_c->p_pcb->remote_ip));
+    HttpPinClient_t *p_e = pin_client((ip != 0U) ? ip : 1U, nowMs);
+    p_e->lastMs = nowMs;
+    return p_e;
+}
+
+static bool client_locked(HttpPinClient_t *p_e, uint32_t nowMs)
+{
+    if (p_e->fails >= HTTP_PIN_MAX_FAILS) {
+        if ((int32_t)(nowMs - p_e->lockUntilMs) < 0) {
+            return true;
+        }
+        p_e->fails = 0U;
+    }
+    return false;
+}
+
 static bool pin_accept(HttpConn_t *p_c)
 {
     if (!p_c->havePin || p_c->p_pcb == NULL) {
         return false;
     }
     uint32_t nowMs = HAL_GetTick();
-    uint32_t ip = ip4_addr_get_u32(ip_2_ip4(&p_c->p_pcb->remote_ip));
-    HttpPinClient_t *p_e = pin_client((ip != 0U) ? ip : 1U, nowMs);
-    p_e->lastMs = nowMs;
-    if (p_e->fails >= HTTP_PIN_MAX_FAILS) {
-        if ((int32_t)(nowMs - p_e->lockUntilMs) < 0) {
-            return false;
-        }
-        p_e->fails = 0U;
+    HttpPinClient_t *p_e = conn_client_slot(p_c, nowMs);
+    if (client_locked(p_e, nowMs)) {
+        return false;
     }
-    if (PLC_HAL_CheckPassword(p_c->pin)) {
+    if (PLC_HAL_CheckOperatorPin(p_c->pin)) {
         p_e->fails = 0U;
         return true;
     }
     p_e->fails++;
     p_e->lockUntilMs = nowMs + HTTP_PIN_LOCKOUT_MS;
     return false;
+}
+
+static bool admin_consume_nonce(HttpConn_t *p_c, const char **pp_errStatus)
+{
+    if (!p_c->haveAdminAuth) {
+        *pp_errStatus = "401 Unauthorized";
+        return false;
+    }
+    if (p_c->adminAuthMalformed || p_c->p_pcb == NULL) {
+        *pp_errStatus = "403 Forbidden";
+        return false;
+    }
+    uint32_t nowMs = HAL_GetTick();
+    HttpPinClient_t *p_e = conn_client_slot(p_c, nowMs);
+    if (client_locked(p_e, nowMs)) {
+        *pp_errStatus = "403 Forbidden";
+        return false;
+    }
+    if (!HTTP_NonceConsume(&g_http_nonces, p_c->adminNonce, nowMs)) {
+        *pp_errStatus = "403 Forbidden";
+        return false;
+    }
+    return true;
+}
+
+static bool admin_verify_mac(HttpConn_t *p_c, const char *p_method, const char *p_path,
+                             const uint8_t bodySha256[MARA_SHA256_BYTES])
+{
+    if (p_c->p_pcb == NULL) {
+        return false;
+    }
+    uint32_t nowMs = HAL_GetTick();
+    HttpPinClient_t *p_e = conn_client_slot(p_c, nowMs);
+    if (PLC_HAL_VerifyAdminAuth(p_c->adminNonce, p_method, p_path, bodySha256, p_c->adminMac)) {
+        p_e->fails = 0U;
+        return true;
+    }
+    p_e->fails++;
+    p_e->lockUntilMs = nowMs + HTTP_PIN_LOCKOUT_MS;
+    return false;
+}
+
+static void handle_nonce(HttpConn_t *p_c)
+{
+    uint8_t nonce[HTTP_AUTH_NONCE_BYTES];
+    for (uint8_t i = 0U; i < HTTP_AUTH_NONCE_BYTES; i += 4U) {
+        uint32_t r = PLC_HAL_RngNext();
+        memcpy(&nonce[i], &r, 4U);
+    }
+    HTTP_NonceIssue(&g_http_nonces, nonce, HAL_GetTick());
+
+    /* Use p_c->body so the response buffer outlives respond() until send_pump finishes. */
+    memcpy(&p_c->body[0], "{\"nonce\":\"", 10U);
+    HTTP_AuthFormatHex(nonce, HTTP_AUTH_NONCE_BYTES, (char *)&p_c->body[10]);
+    memcpy(&p_c->body[42], "\"}", 2U);
+    respond(p_c, "200 OK", "application/json", "", p_c->body, 44U);
 }
 
 static void handle_page(HttpConn_t *p_c)
@@ -426,8 +513,12 @@ static void handle_page(HttpConn_t *p_c)
 
 static void begin_upload(HttpConn_t *p_c)
 {
-    if (!pin_accept(p_c)) {
+    if (!p_c->haveAdminAuth) {
         respond_error(p_c, "401 Unauthorized");
+        return;
+    }
+    if (p_c->adminAuthMalformed) {
+        respond_error(p_c, "403 Forbidden");
         return;
     }
     if (p_c->contentLen == 0U) {
@@ -442,8 +533,14 @@ static void begin_upload(HttpConn_t *p_c)
         respond_error(p_c, "503 Busy");
         return;
     }
+    const char *p_err = "403 Forbidden";
+    if (!admin_consume_nonce(p_c, &p_err)) {
+        respond_error(p_c, p_err);
+        return;
+    }
     g_http_uploadConn = p_c;
     g_http_hmiValid   = false;
+    MaraSha256_Init(&g_http_uploadSha);
     for (uint8_t i = 0U; i < HTTP_MAX_CONNS; i++) {
         HttpConn_t *p_o = &g_http_conns[i];
         if (p_o != p_c && p_o->state == HC_SEND && p_o->streamsFlash) {
@@ -463,6 +560,8 @@ static void headers_complete(HttpConn_t *p_c)
     }
     if (p_c->isGet && p_c->route == ROUTE_PAGE) {
         handle_page(p_c);
+    } else if (p_c->isGet && p_c->route == ROUTE_NONCE) {
+        handle_nonce(p_c);
     } else if (p_c->isPost && p_c->route == ROUTE_MARA) {
         if (p_c->contentLen < PROT_OVERHEAD_BYTES || p_c->contentLen > PROT_MAX_FRAME_BYTES) {
             respond_error(p_c, "400 Bad Request");
@@ -486,29 +585,38 @@ static void mara_frame_complete(HttpConn_t *p_c)
         respond_error(p_c, "400 Bad Request");
         return;
     }
-    switch (p_f[6]) {
-        case PROT_OP_PING:
-        case PROT_OP_GET_INFO:
-        case PROT_OP_VM_STATUS:
-        case PROT_OP_SLOT_READ_BATCH:
-        case PROT_OP_WATCH_SUBSCRIBE:
-        case PROT_OP_WATCH_POLL:
-        case PROT_OP_RTC_GET:
-            break;
-        case PROT_OP_SLOT_WRITE_BATCH:
-        case PROT_OP_VM_CONTROL:
-        case PROT_OP_RTC_SET:
-        case PROT_OP_UNIT_CONFIG_SET:
-        case PROT_OP_MODBUS_MAP_SET:
-            if (!pin_accept(p_c)) {
-                respond_error(p_c, "401 Unauthorized");
+    HttpMaraAccess_t access = HTTP_AuthClassifyOpcode(p_f[6]);
+    if (access == HTTP_MARA_DENY) {
+        /* Program upload, UNIT_CONFIG_EXT, DFU etc. stay off HTTP. */
+        respond_error(p_c, "403 Forbidden");
+        return;
+    }
+    if (access == HTTP_MARA_OPERATOR) {
+        if (p_c->haveAdminAuth) {
+            const char *p_err = "403 Forbidden";
+            uint8_t bodyHash[MARA_SHA256_BYTES];
+            MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+            if (!admin_consume_nonce(p_c, &p_err) ||
+                !admin_verify_mac(p_c, "POST", "/api/mara", bodyHash)) {
+                respond_error(p_c, "403 Forbidden");
                 return;
             }
-            break;
-        default:
-            // Program upload, DFU etc. stay on the USB/TCP MaraProt transports.
+        } else if (!pin_accept(p_c)) {
+            respond_error(p_c, "401 Unauthorized");
+            return;
+        }
+    } else if (access == HTTP_MARA_ADMIN) {
+        const char *p_err = "403 Forbidden";
+        if (!admin_consume_nonce(p_c, &p_err)) {
+            respond_error(p_c, p_err);
+            return;
+        }
+        uint8_t bodyHash[MARA_SHA256_BYTES];
+        MaraSha256_Two(p_c->body, p_c->bodyLen, NULL, 0U, bodyHash);
+        if (!admin_verify_mac(p_c, "POST", "/api/mara", bodyHash)) {
             respond_error(p_c, "403 Forbidden");
             return;
+        }
     }
     p_c->state = HC_WAIT;
     queue_job(p_c, JOB_MARA);
@@ -527,6 +635,8 @@ static void parse_request_line(HttpConn_t *p_c)
     size_t n = strcspn(p_path, " ?");
     if ((n == 1U && p_path[0] == '/') || (n == 11U && strncmp(p_path, "/index.html", n) == 0)) {
         p_c->route = ROUTE_PAGE;
+    } else if (n == 10U && strncmp(p_path, "/api/nonce", n) == 0) {
+        p_c->route = ROUTE_NONCE;
     } else if (n == 9U && strncmp(p_path, "/api/mara", n) == 0) {
         p_c->route = ROUTE_MARA;
     } else if (n == 8U && strncmp(p_path, "/api/hmi", n) == 0) {
@@ -559,6 +669,9 @@ static void parse_header_line(HttpConn_t *p_c)
         strncpy(p_c->pin, p_val, sizeof(p_c->pin) - 1U);   /* over-long values never match */
         p_c->pin[sizeof(p_c->pin) - 1U] = '\0';
         p_c->havePin = true;
+    } else if ((p_val = header_value(p_c->line, "X-Admin-Auth")) != NULL) {
+        p_c->haveAdminAuth      = true;
+        p_c->adminAuthMalformed = !HTTP_AuthParseHeader(p_val, p_c->adminNonce, p_c->adminMac);
     } else if ((p_val = header_value(p_c->line, "Connection")) != NULL) {
         if (strncasecmp(p_val, "close", 5U) == 0) {
             p_c->closeAfter = true;
@@ -620,6 +733,9 @@ static void http_run(HttpConn_t *p_c)
                     }
                     uint16_t got = pbuf_copy_partial(p_c->p_pending, &p_c->body[p_c->bodyLen], (uint16_t)want, 0U);
                     conn_consume(p_c, got);
+                    if (upload && got > 0U) {
+                        MaraSha256_Update(&g_http_uploadSha, &p_c->body[p_c->bodyLen], got);
+                    }
                     p_c->bodyLen      = (uint16_t)(p_c->bodyLen + got);
                     p_c->bodyReceived += got;
                 }
@@ -724,7 +840,14 @@ static void job_done_cb(void *p_arg)
                 p_c->flashOffset += p_c->bodyLen;
                 p_c->bodyLen = 0U;
                 if (p_c->bodyReceived >= p_c->contentLen) {
-                    queue_job(p_c, JOB_FINALIZE);
+                    uint8_t bodyHash[MARA_SHA256_BYTES];
+                    MaraSha256_Final(&g_http_uploadSha, bodyHash);
+                    if (!admin_verify_mac(p_c, "POST", "/api/hmi", bodyHash)) {
+                        g_http_uploadConn = NULL;
+                        respond_error(p_c, "403 Forbidden");
+                    } else {
+                        queue_job(p_c, JOB_FINALIZE);
+                    }
                 }
             }
             break;
@@ -900,6 +1023,7 @@ static void init_cb(void *p_arg)
     if (g_http_listenPcb != NULL) {
         return;
     }
+    HTTP_NonceInit(&g_http_nonces);
     g_http_hmiValid = hmi_image_valid();
     struct tcp_pcb *p_pcb = tcp_new();
     if (p_pcb == NULL) {

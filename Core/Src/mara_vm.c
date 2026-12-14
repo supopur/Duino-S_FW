@@ -2220,10 +2220,13 @@ VmStatus_t VM_StepThread(VmInstance_t *p_vm, uint8_t threadId, uint32_t dt_us)
                 uint16_t offMin = read_u16_le(&p_vm->imageBuf[pc + 10U]);
                 uint8_t  qOut   = 0U;
                 if (enabled && p_vm->hal.rtc_unix_sec != NULL) {
-                    int64_t unixSec = p_vm->hal.rtc_unix_sec();
-                    int64_t days = (unixSec >= 0) ? (unixSec / 86400) : ((unixSec - 86399) / 86400);
-                    int32_t dow  = (int32_t)(((days + 3) % 7 + 7) % 7); // 0=Mon..6=Sun
-                    int32_t secOfDay = (int32_t)(unixSec - days * 86400);
+                    int64_t utcSec   = p_vm->hal.rtc_unix_sec();
+                    int64_t localSec = (p_vm->hal.tz_utc_to_local != NULL)
+                                     ? p_vm->hal.tz_utc_to_local(utcSec)
+                                     : utcSec;
+                    int64_t days     = (localSec >= 0) ? (localSec / 86400) : ((localSec - 86399) / 86400);
+                    int32_t dow      = (int32_t)(((days + 3) % 7 + 7) % 7); // 0=Mon..6=Sun
+                    int32_t secOfDay = (int32_t)(localSec - days * 86400);
                     int32_t minOfDay = secOfDay / 60;
                     if ((flags & (1U << (uint8_t)dow)) != 0U) {
                         if (onMin <= offMin) {
