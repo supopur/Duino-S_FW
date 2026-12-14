@@ -1,7 +1,13 @@
 // Non-blocking TIM7-ISR 1-Wire driver for addressable DS18B20 temperature sensors.
+//
+// Each DIO pin used by a DS18B20 block is its own bus with its own sensor table and
+// conversion/read state machine. Only one 1-Wire transaction runs at a time (TIM7 is shared,
+// also with the CH455G display), so a bus whose transaction can't start retries on its next
+// poll. Bus searches are synchronous and hold a lock that keeps transactions from starting.
 
 #include "ds18b20.h"
 #include "ch455g.h"
+#include "cmsis_os.h"
 #include "hw_tim7.h"
 #include <string.h>
 
@@ -11,11 +17,16 @@
 #define OW_CMD_CONVERT_T        0x44U
 #define OW_CMD_READ_SCRATCHPAD  0xBEU
 
+// A transaction takes ~11 ms (reset, 10 bytes out, 9 in). Longer means TIM7 lost it.
+#define DS_TX_TIMEOUT_MS        50U
+// How long the IDE's bus scan waits for a running transaction or search to finish.
+#define DS_SCAN_LOCK_WAIT_MS    500U
+
 typedef enum {
     DS_BUS_IDLE = 0,
-    DS_BUS_TX_CONVERT_WAIT,
+    DS_BUS_CONVERT,
     DS_BUS_WAIT_CONVERSION,
-    DS_BUS_READ_SENSOR_WAIT
+    DS_BUS_READ
 } DsBusState_t;
 
 typedef enum {
@@ -32,20 +43,29 @@ typedef enum {
     OW_OP_RX_RECOVER
 } OwIsrOp_t;
 
-static bool            g_ds_initialized = false;
-static GPIO_TypeDef   *g_ds_port = NULL;
-static uint16_t        g_ds_pin  = 0U;
-static Ds18b20Sensor_t g_ds_sensors[DS18B20_MAX_SENSORS];
-static uint8_t         g_ds_sensorCount = 0U;
+typedef struct {
+    bool          used;
+    GPIO_TypeDef *p_port;
+    uint16_t      pin;
+    DsTable_t     table;
+    DsBusState_t  state;
+    uint32_t      convStartMs;
+    uint8_t       curIdx;
+    bool          txPending;   // this bus owns the transaction in flight (or just finished)
+} DsBus_t;
 
-static DsBusState_t    g_ds_busState = DS_BUS_IDLE;
-static uint32_t        g_ds_convStartMs = 0U;
-static uint8_t         g_ds_curSensorIdx = 0U;
+static DsBus_t g_ds_buses[DS18B20_MAX_BUSES];
 
-// Async TIM7 transaction buffers
+// Bus search lock: while set, no transaction starts.
+static volatile bool g_ds_scanActive = false;
+
+// Async TIM7 transaction (one at a time, on g_ds_txPort/g_ds_txPin)
 static volatile bool      g_ds_txBusy = false;
 static volatile OwIsrOp_t g_ds_isrOp  = OW_OP_NONE;
 static volatile bool      g_ds_presenceOk = false;
+static GPIO_TypeDef      *g_ds_txPort = NULL;
+static uint16_t           g_ds_txPin  = 0U;
+static uint32_t           g_ds_txStartMs = 0U;
 static uint8_t            g_ds_txBuf[12];
 static uint8_t            g_ds_txLen = 0U;
 static uint8_t            g_ds_txPos = 0U;
@@ -69,24 +89,7 @@ static inline uint8_t ow_read_pin(GPIO_TypeDef *p_port, uint16_t pin)
     return ((p_port->IDR & pin) != 0U) ? 1U : 0U;
 }
 
-static uint8_t dallas_crc8(const uint8_t *p_data, uint8_t len)
-{
-    uint8_t crc = 0U;
-    for (uint8_t i = 0U; i < len; i++) {
-        uint8_t inbyte = p_data[i];
-        for (uint8_t b = 0U; b < 8U; b++) {
-            uint8_t mix = (crc ^ inbyte) & 0x01U;
-            crc >>= 1U;
-            if (mix != 0U) {
-                crc ^= 0x8CU;
-            }
-            inbyte >>= 1U;
-        }
-    }
-    return crc;
-}
-
-// Synchronous primitives used only during explicit 1-Wire Search ROM bus scan
+// Synchronous primitives used only during a 1-Wire Search ROM bus scan
 static bool ow_sync_reset(GPIO_TypeDef *p_port, uint16_t pin)
 {
     ow_low(p_port, pin);
@@ -142,17 +145,17 @@ static uint32_t ds18b20_tim7_step(void)
 {
     switch (g_ds_isrOp) {
         case OW_OP_RESET_PRE:
-            ow_low(g_ds_port, g_ds_pin);
+            ow_low(g_ds_txPort, g_ds_txPin);
             g_ds_isrOp = OW_OP_RESET_LOW;
             return 480U;
 
         case OW_OP_RESET_LOW:
-            ow_release(g_ds_port, g_ds_pin);
+            ow_release(g_ds_txPort, g_ds_txPin);
             g_ds_isrOp = OW_OP_RESET_SAMPLE;
             return 70U;
 
         case OW_OP_RESET_SAMPLE:
-            g_ds_presenceOk = (ow_read_pin(g_ds_port, g_ds_pin) == 0U);
+            g_ds_presenceOk = (ow_read_pin(g_ds_txPort, g_ds_txPin) == 0U);
             g_ds_isrOp = OW_OP_RESET_DONE;
             return 410U;
 
@@ -170,7 +173,7 @@ static uint32_t ds18b20_tim7_step(void)
             return 1U;
 
         case OW_OP_TX_LOW: {
-            ow_low(g_ds_port, g_ds_pin);
+            ow_low(g_ds_txPort, g_ds_txPin);
             uint8_t bit = (g_ds_txBuf[g_ds_txPos] >> g_ds_bitIdx) & 1U;
             g_ds_isrOp = OW_OP_TX_HOLD;
             if (bit != 0U) {
@@ -180,7 +183,7 @@ static uint32_t ds18b20_tim7_step(void)
         }
 
         case OW_OP_TX_HOLD: {
-            ow_release(g_ds_port, g_ds_pin);
+            ow_release(g_ds_txPort, g_ds_txPin);
             uint8_t bit = (g_ds_txBuf[g_ds_txPos] >> g_ds_bitIdx) & 1U;
             g_ds_isrOp = OW_OP_TX_RECOVER;
             if (bit != 0U) {
@@ -210,14 +213,14 @@ static uint32_t ds18b20_tim7_step(void)
             return 0U;
 
         case OW_OP_RX_LOW:
-            ow_low(g_ds_port, g_ds_pin);
+            ow_low(g_ds_txPort, g_ds_txPin);
             g_ds_isrOp = OW_OP_RX_SAMPLE;
             return 2U;
 
         case OW_OP_RX_SAMPLE:
-            ow_release(g_ds_port, g_ds_pin);
+            ow_release(g_ds_txPort, g_ds_txPin);
             HW_DWT_DelayUs(10U);
-            if (ow_read_pin(g_ds_port, g_ds_pin) != 0U) {
+            if (ow_read_pin(g_ds_txPort, g_ds_txPin) != 0U) {
                 g_ds_rxBuf[g_ds_rxPos] |= (uint8_t)(1U << g_ds_bitIdx);
             }
             g_ds_isrOp = OW_OP_RX_RECOVER;
@@ -248,19 +251,65 @@ static uint32_t ds18b20_tim7_step(void)
     }
 }
 
-static bool start_async_tx_rx(const uint8_t *p_tx, uint8_t txLen, uint8_t rxLen)
+static bool start_async_tx_rx(GPIO_TypeDef *p_port, uint16_t pin, uint32_t nowMs,
+                              const uint8_t *p_tx, uint8_t txLen, uint8_t rxLen)
 {
-    if (g_ds_txBusy || HW_TIM7_IsBusy() || txLen > sizeof(g_ds_txBuf) || rxLen > sizeof(g_ds_rxBuf)) {
+    if (txLen > sizeof(g_ds_txBuf) || rxLen > sizeof(g_ds_rxBuf)) {
         return false;
     }
-    memcpy(g_ds_txBuf, p_tx, txLen);
-    g_ds_txLen      = txLen;
-    g_ds_rxLen      = rxLen;
-    g_ds_presenceOk = false;
-    g_ds_txBusy     = true;
-    g_ds_isrOp      = OW_OP_RESET_PRE;
-    HW_TIM7_ScheduleUs(1U, ds18b20_tim7_step);
-    return true;
+    bool started = false;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (!g_ds_txBusy && !g_ds_scanActive && !HW_TIM7_IsBusy()) {
+        memcpy(g_ds_txBuf, p_tx, txLen);
+        memset(g_ds_rxBuf, 0, sizeof(g_ds_rxBuf));
+        g_ds_txPort     = p_port;
+        g_ds_txPin      = pin;
+        g_ds_txLen      = txLen;
+        g_ds_rxLen      = rxLen;
+        g_ds_presenceOk = false;
+        g_ds_txStartMs  = nowMs;
+        g_ds_txBusy     = true;
+        g_ds_isrOp      = OW_OP_RESET_PRE;
+        HW_TIM7_ScheduleUs(1U, ds18b20_tim7_step);
+        started = true;
+    }
+    __set_PRIMASK(primask);
+    return started;
+}
+
+// Drop a transaction the ISR never finished (fails as "no presence").
+static void abort_tx(void)
+{
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (g_ds_txBusy) {
+        HW_TIM7_Cancel();
+        ow_release(g_ds_txPort, g_ds_txPin);
+        g_ds_isrOp      = OW_OP_NONE;
+        g_ds_presenceOk = false;
+        g_ds_txBusy     = false;
+    }
+    __set_PRIMASK(primask);
+    CH455G_PumpQueue();
+}
+
+static bool scan_lock_try(void)
+{
+    bool locked = false;
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    if (!g_ds_txBusy && !g_ds_scanActive) {
+        g_ds_scanActive = true;
+        locked = true;
+    }
+    __set_PRIMASK(primask);
+    return locked;
+}
+
+static void scan_unlock(void)
+{
+    g_ds_scanActive = false;
 }
 
 static void configure_pin_od(GPIO_TypeDef *p_port, uint16_t pin)
@@ -275,27 +324,9 @@ static void configure_pin_od(GPIO_TypeDef *p_port, uint16_t pin)
     HW_DWT_DelayUs(1000U);
 }
 
-void DS18B20_ResetAll(void)
+// Search ROM over the whole bus (caller holds the scan lock). Stops at the first bad ROM.
+static uint8_t search_roms(GPIO_TypeDef *p_port, uint16_t pin, uint8_t *p_outRoms8, uint8_t maxSensors)
 {
-    g_ds_initialized  = false;
-    g_ds_port         = NULL;
-    g_ds_pin          = 0U;
-    g_ds_sensorCount  = 0U;
-    g_ds_busState     = DS_BUS_IDLE;
-    g_ds_txBusy       = false;
-    g_ds_isrOp        = OW_OP_NONE;
-    memset(g_ds_sensors, 0, sizeof(g_ds_sensors));
-}
-
-uint8_t DS18B20_ScanBus(GPIO_TypeDef *p_port, uint16_t pin,
-                        Ds18b20Sensor_t *p_outSensors, uint8_t maxSensors)
-{
-    if (p_port == NULL || maxSensors == 0U) {
-        return 0U;
-    }
-    HW_DWT_EnsureInit();
-    configure_pin_od(p_port, pin);
-
     uint8_t found = 0U;
     uint8_t rom[8] = {0};
     uint8_t lastDiscrepancy = 0U;
@@ -351,12 +382,11 @@ uint8_t DS18B20_ScanBus(GPIO_TypeDef *p_port, uint16_t pin,
             }
         }
 
-        if (!searchOk || rom[0] == 0x00U || dallas_crc8(rom, 7U) != rom[7]) {
+        if (!searchOk || rom[0] == 0x00U || DsCrc8(rom, 7U) != rom[7]) {
             break;
         }
 
-        memcpy(p_outSensors[found].rom, rom, 8U);
-        p_outSensors[found].active = true;
+        memcpy(&p_outRoms8[(uint32_t)found * 8U], rom, 8U);
         found++;
 
         lastDiscrepancy = lastZero;
@@ -368,109 +398,140 @@ uint8_t DS18B20_ScanBus(GPIO_TypeDef *p_port, uint16_t pin,
     return found;
 }
 
-bool DS18B20_EnsureInit(GPIO_TypeDef *p_port, uint16_t pin)
+void DS18B20_ResetAll(void)
 {
-    if (p_port == NULL) {
-        return false;
-    }
-    if (g_ds_initialized && g_ds_port == p_port && g_ds_pin == pin) {
-        return true;
-    }
+    g_ds_scanActive = false;
+    g_ds_txBusy     = false;
+    g_ds_isrOp      = OW_OP_NONE;
+    g_ds_txPort     = NULL;
+    g_ds_txPin      = 0U;
+    memset(g_ds_buses, 0, sizeof(g_ds_buses));
+}
 
-    g_ds_port = p_port;
-    g_ds_pin  = pin;
+uint8_t DS18B20_ScanBus(GPIO_TypeDef *p_port, uint16_t pin, uint8_t *p_outRoms8, uint8_t maxSensors)
+{
+    if (p_port == NULL || p_outRoms8 == NULL || maxSensors == 0U) {
+        return 0U;
+    }
+    HW_DWT_EnsureInit();
+
+    uint32_t waitStart = HAL_GetTick();
+    while (!scan_lock_try()) {
+        if ((HAL_GetTick() - waitStart) >= DS_SCAN_LOCK_WAIT_MS) {
+            return 0U;
+        }
+        osDelay(1);
+    }
+    configure_pin_od(p_port, pin);
+    uint8_t found = search_roms(p_port, pin, p_outRoms8, maxSensors);
+    scan_unlock();
+    return found;
+}
+
+static DsBus_t *get_bus(GPIO_TypeDef *p_port, uint16_t pin)
+{
+    DsBus_t *p_free = NULL;
+    for (uint8_t i = 0U; i < DS18B20_MAX_BUSES; i++) {
+        DsBus_t *p_b = &g_ds_buses[i];
+        if (p_b->used && p_b->p_port == p_port && p_b->pin == pin) {
+            return p_b;
+        }
+        if (!p_b->used && p_free == NULL) {
+            p_free = p_b;
+        }
+    }
+    if (p_free == NULL) {
+        return NULL;
+    }
+    memset(p_free, 0, sizeof(*p_free));
+    p_free->used   = true;
+    p_free->p_port = p_port;
+    p_free->pin    = pin;
+    p_free->state  = DS_BUS_IDLE;
+    DsTable_Init(&p_free->table);
     HW_DWT_EnsureInit();
     HW_TIM7_EnsureInit();
-
-    g_ds_sensorCount = DS18B20_ScanBus(p_port, pin, g_ds_sensors, DS18B20_MAX_SENSORS);
-    g_ds_busState    = DS_BUS_IDLE;
-    g_ds_initialized = true;
-    return true;
+    configure_pin_od(p_port, pin);
+    return p_free;
 }
 
-static int8_t find_or_register_sensor(uint64_t rom64, uint8_t busIndex)
+static void bus_rescan(DsBus_t *p_b, uint32_t nowMs)
 {
-    if (rom64 != 0ULL) {
-        uint8_t target[8];
-        for (uint8_t i = 0U; i < 8U; i++) {
-            target[i] = (uint8_t)((rom64 >> (i * 8U)) & 0xFFU);
-        }
-        for (uint8_t i = 0U; i < g_ds_sensorCount; i++) {
-            if (memcmp(g_ds_sensors[i].rom, target, 8U) == 0) {
-                return (int8_t)i;
+    if (!scan_lock_try()) {
+        return;   // another transaction or search is running: try on the next poll
+    }
+    uint8_t roms[DS18B20_MAX_SENSORS * 8U];
+    uint8_t found = search_roms(p_b->p_port, p_b->pin, roms, DS18B20_MAX_SENSORS);
+    scan_unlock();
+    DsTable_ScanDone(&p_b->table, roms, found, nowMs);
+}
+
+static void bus_start_read(DsBus_t *p_b, uint32_t nowMs)
+{
+    uint8_t cmd[10];
+    cmd[0] = OW_CMD_MATCH_ROM;
+    memcpy(&cmd[1], p_b->table.slots[p_b->curIdx].rom, 8U);
+    cmd[9] = OW_CMD_READ_SCRATCHPAD;
+    p_b->txPending = start_async_tx_rx(p_b->p_port, p_b->pin, nowMs, cmd, 10U, 9U);
+}
+
+static void bus_step(DsBus_t *p_b, uint32_t nowMs)
+{
+    // Finish this bus's transaction once the ISR is done with it.
+    if (p_b->txPending) {
+        if (g_ds_txBusy) {
+            if ((nowMs - g_ds_txStartMs) < DS_TX_TIMEOUT_MS) {
+                return;
             }
+            abort_tx();
         }
-        if (g_ds_sensorCount < DS18B20_MAX_SENSORS) {
-            uint8_t idx = g_ds_sensorCount++;
-            memcpy(g_ds_sensors[idx].rom, target, 8U);
-            g_ds_sensors[idx].active = true;
-            g_ds_sensors[idx].ok     = false;
-            return (int8_t)idx;
+        __DMB();
+        p_b->txPending = false;
+        if (p_b->state == DS_BUS_CONVERT) {
+            // Without a presence pulse the reads that follow fail and count as such.
+            p_b->convStartMs = nowMs;
+            p_b->state       = DS_BUS_WAIT_CONVERSION;
+        } else if (p_b->state == DS_BUS_READ) {
+            uint8_t sp[9];
+            memcpy(sp, g_ds_rxBuf, sizeof(sp));
+            (void)DsTable_ApplyRead(&p_b->table, p_b->curIdx, g_ds_presenceOk, sp);
+            p_b->curIdx++;
         }
-        return -1;
     }
 
-    if (busIndex < g_ds_sensorCount) {
-        return (int8_t)busIndex;
-    }
-    return -1;
-}
-
-static void step_bus_machine(uint32_t nowMs)
-{
-    if (!g_ds_initialized || g_ds_sensorCount == 0U || g_ds_txBusy) {
-        return;
-    }
-
-    switch (g_ds_busState) {
+    switch (p_b->state) {
         case DS_BUS_IDLE: {
+            if (DsTable_RescanDue(&p_b->table, nowMs)) {
+                bus_rescan(p_b, nowMs);
+            }
+            if (p_b->table.count == 0U) {
+                break;
+            }
             uint8_t cmd[2] = {OW_CMD_SKIP_ROM, OW_CMD_CONVERT_T};
-            if (start_async_tx_rx(cmd, 2U, 0U)) {
-                g_ds_busState = DS_BUS_TX_CONVERT_WAIT;
+            if (start_async_tx_rx(p_b->p_port, p_b->pin, nowMs, cmd, 2U, 0U)) {
+                p_b->txPending = true;
+                p_b->state     = DS_BUS_CONVERT;
             }
             break;
         }
 
-        case DS_BUS_TX_CONVERT_WAIT:
-            g_ds_convStartMs = nowMs;
-            g_ds_busState    = DS_BUS_WAIT_CONVERSION;
+        case DS_BUS_CONVERT:
             break;
 
         case DS_BUS_WAIT_CONVERSION:
-            if ((nowMs - g_ds_convStartMs) >= DS18B20_CONV_WAIT_MS) {
-                g_ds_curSensorIdx = 0U;
-                uint8_t cmd[10];
-                cmd[0] = OW_CMD_MATCH_ROM;
-                memcpy(&cmd[1], g_ds_sensors[0].rom, 8U);
-                cmd[9] = OW_CMD_READ_SCRATCHPAD;
-                if (start_async_tx_rx(cmd, 10U, 9U)) {
-                    g_ds_busState = DS_BUS_READ_SENSOR_WAIT;
-                }
+            if ((nowMs - p_b->convStartMs) < DS18B20_CONV_WAIT_MS) {
+                break;
+            }
+            p_b->curIdx = 0U;
+            p_b->state  = DS_BUS_READ;
+            // fall through
+        case DS_BUS_READ:
+            if (p_b->curIdx >= p_b->table.count) {
+                p_b->state = DS_BUS_IDLE;
+            } else if (!p_b->txPending) {
+                bus_start_read(p_b, nowMs);   // busy TIM7: retried on the next poll
             }
             break;
-
-        case DS_BUS_READ_SENSOR_WAIT: {
-            Ds18b20Sensor_t *p_s = &g_ds_sensors[g_ds_curSensorIdx];
-            if (g_ds_presenceOk && dallas_crc8(g_ds_rxBuf, 8U) == g_ds_rxBuf[8]) {
-                int16_t raw = (int16_t)(((uint16_t)g_ds_rxBuf[1] << 8U) | g_ds_rxBuf[0]);
-                p_s->tempC = (float)raw * 0.0625f;
-                p_s->ok    = true;
-            } else {
-                p_s->ok = false;
-            }
-
-            g_ds_curSensorIdx++;
-            if (g_ds_curSensorIdx < g_ds_sensorCount) {
-                uint8_t cmd[10];
-                cmd[0] = OW_CMD_MATCH_ROM;
-                memcpy(&cmd[1], g_ds_sensors[g_ds_curSensorIdx].rom, 8U);
-                cmd[9] = OW_CMD_READ_SCRATCHPAD;
-                start_async_tx_rx(cmd, 10U, 9U);
-            } else {
-                g_ds_busState = DS_BUS_IDLE;
-            }
-            break;
-        }
     }
 }
 
@@ -478,17 +539,30 @@ bool DS18B20_PollAndRead(GPIO_TypeDef *p_port, uint16_t pin,
                          uint64_t rom64, uint8_t busIndex,
                          uint32_t nowMs, float *p_tempC, bool *p_ok)
 {
-    DS18B20_EnsureInit(p_port, pin);
-    step_bus_machine(nowMs);
+    int8_t idx = -1;
+    DsBus_t *p_b = (p_port != NULL) ? get_bus(p_port, pin) : NULL;
+    if (p_b != NULL) {
+        if (rom64 != 0ULL) {
+            uint8_t rom[8];
+            for (uint8_t i = 0U; i < 8U; i++) {
+                rom[i] = (uint8_t)((rom64 >> (i * 8U)) & 0xFFU);
+            }
+            idx = DsTable_ForRom(&p_b->table, rom);
+        }
+        bus_step(p_b, nowMs);
+        if (rom64 == 0ULL) {
+            idx = DsTable_ForIndex(&p_b->table, busIndex);
+        }
+    }
 
-    int8_t idx = find_or_register_sensor(rom64, busIndex);
     if (idx < 0) {
         if (p_tempC != NULL) { *p_tempC = 0.0f; }
         if (p_ok != NULL)    { *p_ok = false; }
         return false;
     }
 
-    if (p_tempC != NULL) { *p_tempC = g_ds_sensors[idx].tempC; }
-    if (p_ok != NULL)    { *p_ok = g_ds_sensors[idx].ok; }
-    return g_ds_sensors[idx].ok;
+    const DsSlot_t *p_s = &p_b->table.slots[idx];
+    if (p_tempC != NULL) { *p_tempC = p_s->tempC; }
+    if (p_ok != NULL)    { *p_ok = p_s->ok; }
+    return p_s->ok;
 }

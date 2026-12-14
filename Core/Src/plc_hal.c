@@ -2408,13 +2408,8 @@ static uint8_t hal_onewire_scan(uint8_t dioPin, uint8_t *p_outRoms8, uint8_t max
     if (dioPin >= PLC_DIO_MAX_INDEX || kDioMap[dioPin].p_port == NULL || p_outRoms8 == NULL) {
         return 0U;
     }
-    Ds18b20Sensor_t found[DS18B20_MAX_SENSORS];
     uint8_t limit = (maxSensors < DS18B20_MAX_SENSORS) ? maxSensors : DS18B20_MAX_SENSORS;
-    uint8_t count = DS18B20_ScanBus(kDioMap[dioPin].p_port, kDioMap[dioPin].pin, found, limit);
-    for (uint8_t i = 0U; i < count; i++) {
-        memcpy(&p_outRoms8[(size_t)i * 8U], found[i].rom, 8U);
-    }
-    return count;
+    return DS18B20_ScanBus(kDioMap[dioPin].p_port, kDioMap[dioPin].pin, p_outRoms8, limit);
 }
 
 static void enter_rom_dfu(void)
