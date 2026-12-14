@@ -163,7 +163,6 @@ static uint32_t ds18b20_tim7_step(void)
             if (!g_ds_presenceOk || g_ds_txLen == 0U) {
                 g_ds_txBusy = false;
                 g_ds_isrOp  = OW_OP_NONE;
-                CH455G_PumpQueue();
                 return 0U;
             }
             g_ds_txPos  = 0U;
@@ -209,7 +208,6 @@ static uint32_t ds18b20_tim7_step(void)
             }
             g_ds_txBusy = false;
             g_ds_isrOp  = OW_OP_NONE;
-            CH455G_PumpQueue();
             return 0U;
 
         case OW_OP_RX_LOW:
@@ -241,7 +239,6 @@ static uint32_t ds18b20_tim7_step(void)
             }
             g_ds_txBusy = false;
             g_ds_isrOp  = OW_OP_NONE;
-            CH455G_PumpQueue();
             return 0U;
 
         default:
@@ -325,6 +322,7 @@ static void configure_pin_od(GPIO_TypeDef *p_port, uint16_t pin)
 }
 
 // Search ROM over the whole bus (caller holds the scan lock). Stops at the first bad ROM.
+// Returns only temperature sensors of a supported family.
 static uint8_t search_roms(GPIO_TypeDef *p_port, uint16_t pin, uint8_t *p_outRoms8, uint8_t maxSensors)
 {
     uint8_t found = 0U;
@@ -386,8 +384,11 @@ static uint8_t search_roms(GPIO_TypeDef *p_port, uint16_t pin, uint8_t *p_outRom
             break;
         }
 
-        memcpy(&p_outRoms8[(uint32_t)found * 8U], rom, 8U);
-        found++;
+        // Other 1-Wire devices on the bus are passed over; the search goes on past them.
+        if (DsFamilySupported(rom[0])) {
+            memcpy(&p_outRoms8[(uint32_t)found * 8U], rom, 8U);
+            found++;
+        }
 
         lastDiscrepancy = lastZero;
         if (lastDiscrepancy == 0U) {

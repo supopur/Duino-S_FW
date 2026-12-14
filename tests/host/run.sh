@@ -16,4 +16,5 @@ run() {
 run test_eth_link_wd "$ROOT/tests/host/test_eth_link_wd.c" "$ROOT/Core/Src/eth_link_wd.c"
 run test_num_fmt     "$ROOT/tests/host/test_num_fmt.c"     "$ROOT/Core/Src/num_fmt.c"
 run test_ds18b20_bus "$ROOT/tests/host/test_ds18b20_bus.c" "$ROOT/Core/Src/ds18b20_bus.c"
+run test_us_clock    "$ROOT/tests/host/test_us_clock.c"
 [ $fail -eq 0 ] && echo "ALL HOST TESTS PASSED" || { echo "HOST TESTS FAILED"; exit 1; }

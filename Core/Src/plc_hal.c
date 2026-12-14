@@ -1241,6 +1241,10 @@ static void eeprom_unlock(void)
     }
 }
 
+// Stuck-bus I2C operations in a row before the sensor poller clears the bus.
+#define PLC_HAL_I2C_RECOVER_FAULTS 3U
+
+// 9 SCL clocks plus STOP (in MX_I2C1_Init), then a fresh peripheral. Call with the EEPROM lock.
 static void recover_i2c1(void)
 {
     HAL_I2C_DeInit(&hi2c1);
@@ -3349,6 +3353,11 @@ void PLC_HAL_StepCommIo(void)
         TMP75_PollAll(&hi2c1, nowMs);
         BME280_PollAll(&hi2c1, nowMs);
         SHT40_PollAll(&hi2c1, nowMs);
+        // A slave holding SDA or a wedged peripheral fails every sensor until the bus is cleared.
+        if (I2C_Lite_BusFaults() >= PLC_HAL_I2C_RECOVER_FAULTS) {
+            recover_i2c1();
+            I2C_Lite_ClearBusFaults();
+        }
         if (g_plc_hal_eepromMutex != NULL && osKernelGetState() == osKernelRunning) {
             osMutexRelease(g_plc_hal_eepromMutex);
         }

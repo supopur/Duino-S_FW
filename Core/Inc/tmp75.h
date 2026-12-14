@@ -15,7 +15,8 @@ extern "C" {
 #define TMP75_BASE_ADDR_7BIT   0x48U
 #define TMP75_MAX_ADDR_7BIT    0x4FU
 #define TMP75_MAX_SENSORS      8U
-#define TMP75_POLL_PERIOD_MS   50U
+// A 12-bit conversion takes 220 ms (typ.); polling faster only re-reads the same value.
+#define TMP75_POLL_PERIOD_MS   250U
 
 // Reset all TMP75 lazy-init states (called on PLC_HAL_Init / VM program reload).
 void TMP75_ResetAll(void);

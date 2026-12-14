@@ -10,10 +10,19 @@
 #define BME280_REG_CTRL_HUM   0xF2U
 #define BME280_REG_CTRL_MEAS  0xF4U
 #define BME280_REG_CONFIG     0xF5U
-#define BME280_REG_DATA_START 0xF7U
 
 #define BME280_CHIP_ID        0x60U
 #define BMP280_CHIP_ID        0x58U
+
+#define BME280_MODE_MASK      0x03U
+#define BME280_MODE_NORMAL    0x03U
+// Temperature and pressure read this until the first conversion after a power-on reset.
+#define BME280_SKIPPED_PT     0x80000
+// First conversion with x1 oversampling takes up to 9.3 ms; read it after this.
+#define BME280_FIRST_READ_MS  20U
+// ctrl_meas, config, a reserved byte, then the 8 data bytes (0xF7..0xFE): one burst from 0xF4.
+#define BME280_READ_LEN       11U
+#define BME280_READ_DATA_OFS  3U
 
 typedef struct {
     uint16_t dig_T1;
@@ -46,7 +55,6 @@ typedef struct {
     float        pressHpa;
     uint32_t     lastPollMs;
     uint32_t     lastRetryMs;
-    uint8_t      rxBuf[8];
     Bme280Calib_t calib;
 } Bme280Slot_t;
 
@@ -70,11 +78,26 @@ static int16_t read_s16_le(const uint8_t *p)
     return (int16_t)read_u16_le(p);
 }
 
+static int32_t raw_adc_P(const uint8_t *p_raw)
+{
+    return (int32_t)(((uint32_t)p_raw[0] << 12U) | ((uint32_t)p_raw[1] << 4U) | ((uint32_t)p_raw[2] >> 4U));
+}
+
+static int32_t raw_adc_T(const uint8_t *p_raw)
+{
+    return (int32_t)(((uint32_t)p_raw[3] << 12U) | ((uint32_t)p_raw[4] << 4U) | ((uint32_t)p_raw[5] >> 4U));
+}
+
+static int32_t raw_adc_H(const uint8_t *p_raw)
+{
+    return (int32_t)(((uint32_t)p_raw[6] << 8U) | (uint32_t)p_raw[7]);
+}
+
 static void compensate_raw(Bme280Slot_t *p_slot, const uint8_t *p_raw)
 {
-    int32_t adc_P = (int32_t)(((uint32_t)p_raw[0] << 12U) | ((uint32_t)p_raw[1] << 4U) | ((uint32_t)p_raw[2] >> 4U));
-    int32_t adc_T = (int32_t)(((uint32_t)p_raw[3] << 12U) | ((uint32_t)p_raw[4] << 4U) | ((uint32_t)p_raw[5] >> 4U));
-    int32_t adc_H = (int32_t)(((uint32_t)p_raw[6] << 8U) | (uint32_t)p_raw[7]);
+    int32_t adc_P = raw_adc_P(p_raw);
+    int32_t adc_T = raw_adc_T(p_raw);
+    int32_t adc_H = raw_adc_H(p_raw);
 
     const Bme280Calib_t *c = &p_slot->calib;
 
@@ -187,9 +210,10 @@ bool BME280_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
         return false;
     }
 
+    // Not ok until the first conversion has been read.
     p_slot->initialized = true;
-    p_slot->lastPollMs  = HAL_GetTick() - BME280_POLL_PERIOD_MS;
-    p_slot->ok          = true;
+    p_slot->lastPollMs  = HAL_GetTick() - BME280_POLL_PERIOD_MS + BME280_FIRST_READ_MS;
+    p_slot->ok          = false;
     return true;
 }
 
@@ -213,13 +237,27 @@ bool BME280_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32
         }
     } else if ((nowMs - p_slot->lastPollMs) >= BME280_POLL_PERIOD_MS) {
         uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
+        uint8_t  buf[BME280_READ_LEN];
         p_slot->lastPollMs = nowMs;
-        if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_DATA_START, I2C_LITE_MEMADD_8BIT,
-                             p_slot->rxBuf, 8U, 10U) == HAL_OK) {
-            compensate_raw(p_slot, p_slot->rxBuf);
-            p_slot->ok = true;
-        } else {
+        if (I2C_Lite_MemRead(p_hi2c, addr8Bit, BME280_REG_CTRL_MEAS, I2C_LITE_MEMADD_8BIT,
+                             buf, BME280_READ_LEN, 10U) != HAL_OK) {
             p_slot->ok = false;
+        } else {
+            const uint8_t *p_data = &buf[BME280_READ_DATA_OFS];
+            bool skippedPT = (raw_adc_T(p_data) == BME280_SKIPPED_PT) && (raw_adc_P(p_data) == BME280_SKIPPED_PT);
+            if ((buf[0] & BME280_MODE_MASK) != BME280_MODE_NORMAL) {
+                // Back in sleep mode: the sensor reset after a hot-plug or brown-out. Set it
+                // up again; ok stays false until a fresh reading.
+                p_slot->ok          = false;
+                p_slot->initialized = false;
+                p_slot->lastRetryMs = nowMs;
+                BME280_EnsureInit(p_hi2c, addr7Bit);
+            } else if (skippedPT) {
+                p_slot->ok = false;    // no conversion finished yet
+            } else {
+                compensate_raw(p_slot, p_data);
+                p_slot->ok = true;
+            }
         }
     }
 

@@ -20,6 +20,10 @@
  * only when two reads in a row return it, since a sensor that just got power returns it before
  * its first conversion.
  *
+ * Only temperature sensors are used: DS18B20 (family 0x28), DS1822 (0x22), same format, and
+ * DS18S20 (0x10), whose 0.5 C reading is refined with COUNT_REMAIN. Other 1-Wire devices on
+ * the bus are skipped.
+ *
  * Pure logic, no HAL. Host tests: tests/host/test_ds18b20_bus.c.
  */
 #ifndef DS18B20_BUS_H
@@ -37,6 +41,10 @@ extern "C" {
 #define DS18B20_RESCAN_MIN_MS   5000U
 #define DS18B20_RESCAN_MAX_MS   60000U
 #define DS18B20_RAW_POWER_ON    0x0550   /* 85.0 C */
+
+#define DS_FAMILY_DS18S20       0x10U
+#define DS_FAMILY_DS1822        0x22U
+#define DS_FAMILY_DS18B20       0x28U
 
 typedef struct {
     uint8_t rom[8];
@@ -65,9 +73,13 @@ typedef enum {
 
 uint8_t DsCrc8(const uint8_t *p_data, uint8_t len);
 
+/* True for the temperature sensor families this driver reads (first ROM byte). */
+bool DsFamilySupported(uint8_t family);
+
 void DsTable_Init(DsTable_t *p_t);
 
-/* Slot of a ROM-addressed sensor, registering (and pinning) it when it isn't known. -1: full. */
+/* Slot of a ROM-addressed sensor, registering (and pinning) it when it isn't known.
+ * -1: table full, or not a supported sensor family. */
 int8_t DsTable_ForRom(DsTable_t *p_t, const uint8_t rom[8]);
 
 /* Slot of the busIndex-th sensor, or -1 (and a search is requested) when there is none. */
@@ -76,7 +88,7 @@ int8_t DsTable_ForIndex(DsTable_t *p_t, uint8_t busIndex);
 /* True when the bus should be searched now. */
 bool DsTable_RescanDue(DsTable_t *p_t, uint32_t nowMs);
 
-/* Merge the ROM codes a search found (p_roms: n * 8 bytes). */
+/* Merge the ROM codes a search found (p_roms: n * 8 bytes). Unsupported families are skipped. */
 void DsTable_ScanDone(DsTable_t *p_t, const uint8_t *p_roms, uint8_t n, uint32_t nowMs);
 
 /* Apply the result of a Read Scratchpad: presence pulse seen and the 9 bytes read. */

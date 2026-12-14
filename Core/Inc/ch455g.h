@@ -21,7 +21,8 @@ extern "C" {
 // Reset CH455G state (called on PLC_HAL_Init / VM program reload).
 void CH455G_ResetAll(void);
 
-// Lazily initialize CH455G on the specified SCL and SDA GPIO pins.
+// Lazily initialize a CH455G on the specified SCL and SDA GPIO pins and pick it for the next
+// CH455G_Update. Each pin pair keeps its own state, so several displays can share the driver.
 void CH455G_EnsureInit(GPIO_TypeDef *p_sclPort, uint16_t sclPin,
                        GPIO_TypeDef *p_sdaPort, uint16_t sdaPin);
 
@@ -29,7 +30,8 @@ void CH455G_EnsureInit(GPIO_TypeDef *p_sclPort, uint16_t sclPin,
 // Only queues changed registers into the non-blocking TIM7 ISR ring buffer.
 void CH455G_Update(bool enable, uint8_t brightness1to8, const uint8_t segBytes[4]);
 
-// Kick the TIM7 ISR transmitter if frames are queued and TIM7 is idle.
+// Kick the TIM7 ISR transmitter if frames are queued and TIM7 is idle. Also called from the
+// TIM7 ISR when another TIM7 user finishes.
 void CH455G_PumpQueue(void);
 
 // Encode a character/digit (0..15 hex, -1 blank, -2 minus) + optional DP into 7-seg byte.

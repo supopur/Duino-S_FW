@@ -32,7 +32,7 @@ bool HW_TIM7_IsBusy(void);
 // Enable Cortex-M4 DWT->CYCCNT for sub-microsecond timing.
 void HW_DWT_EnsureInit(void);
 
-// Return current microsecond timestamp using DWT->CYCCNT (168 MHz).
+// Microsecond timestamp from DWT->CYCCNT; wraps at 2^32 us. Safe from tasks and ISRs.
 uint32_t HW_DWT_Micros(void);
 
 // Busy-wait delay in microseconds (only used during rare explicit bus scan).

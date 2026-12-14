@@ -1,10 +1,13 @@
 // Shared lazy-initialized TIM7 (1 MHz / 1 us) hardware timer dispatcher.
 
 #include "hw_tim7.h"
+#include "ch455g.h"
+#include "us_clock.h"
 
 static bool                    g_tim7_initialized = false;
 static bool                    g_dwt_initialized = false;
 static volatile HwTim7StepFn_t g_tim7_stepFn = NULL;
+static UsClock_t               g_us_clock;
 
 void HW_DWT_EnsureInit(void)
 {
@@ -14,6 +17,7 @@ void HW_DWT_EnsureInit(void)
     CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
     DWT->CYCCNT = 0U;
     DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    UsClock_Init(&g_us_clock, DWT->CYCCNT, HAL_GetTick());
     g_dwt_initialized = true;
 }
 
@@ -24,7 +28,12 @@ uint32_t HW_DWT_Micros(void)
     }
     uint32_t mhz = SystemCoreClock / 1000000U;
     if (mhz == 0U) { mhz = 168U; }
-    return DWT->CYCCNT / mhz;
+    // Short critical section: tasks and ISRs share the accumulator.
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    uint32_t us = UsClock_Advance(&g_us_clock, DWT->CYCCNT, HAL_GetTick(), mhz);
+    __set_PRIMASK(primask);
+    return us;
 }
 
 void HW_DWT_DelayUs(uint32_t us)
@@ -136,5 +145,7 @@ void HW_TIM7_OnIrq(void)
         TIM7->CR1 |= TIM_CR1_CEN;
     } else {
         g_tim7_stepFn = NULL;
+        // TIM7 is free again: send display frames queued while a DS18B20 transaction ran.
+        CH455G_PumpQueue();
     }
 }

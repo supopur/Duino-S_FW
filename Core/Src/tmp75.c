@@ -5,7 +5,8 @@
 
 #define TMP75_REG_TEMP         0x00U
 #define TMP75_REG_CONFIG       0x01U
-#define TMP75_CFG_12BIT_CONT   0x00U
+// R1:R0 = 11 (12-bit, 0.0625 degC), continuous conversion, comparator mode.
+#define TMP75_CFG_12BIT_CONT   0x60U
 
 typedef struct {
     bool     active;
@@ -46,12 +47,8 @@ bool TMP75_EnsureInit(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit)
     uint16_t addr8Bit = (uint16_t)(addr7Bit << 1U);
     uint8_t cfg = TMP75_CFG_12BIT_CONT;
     if (I2C_Lite_MemWrite(p_hi2c, addr8Bit, TMP75_REG_CONFIG, I2C_LITE_MEMADD_8BIT, &cfg, 1U, 10U) == HAL_OK) {
-        uint8_t initBuf[2] = {0U, 0U};
-        if (I2C_Lite_MemRead(p_hi2c, addr8Bit, TMP75_REG_TEMP, I2C_LITE_MEMADD_8BIT, initBuf, 2U, 10U) == HAL_OK) {
-            int16_t raw12 = (int16_t)((uint16_t)initBuf[0] << 8U | initBuf[1]) >> 4;
-            p_slot->tempC = (float)raw12 * 0.0625f;
-            p_slot->ok = true;
-        }
+        // First read one poll period (longer than a 12-bit conversion) later: a sensor that
+        // just got power reads its reset value until the first conversion ends.
         p_slot->initialized = true;
         p_slot->lastPollMs  = HAL_GetTick();
     } else {
@@ -85,7 +82,10 @@ bool TMP75_ReadCachedOrPoll(I2C_HandleTypeDef *p_hi2c, uint8_t addr7Bit, uint32_
             p_slot->tempC = (float)raw12 * 0.0625f;
             p_slot->ok = true;
         } else {
-            p_slot->ok = false;
+            // Set it up again once it answers: a re-plugged sensor is back in 9-bit mode.
+            p_slot->ok          = false;
+            p_slot->initialized = false;
+            p_slot->lastRetryMs = nowMs;
         }
     }
 

@@ -20,6 +20,28 @@ uint8_t DsCrc8(const uint8_t *p_data, uint8_t len)
     return crc;
 }
 
+bool DsFamilySupported(uint8_t family)
+{
+    return family == DS_FAMILY_DS18B20 || family == DS_FAMILY_DS1822 || family == DS_FAMILY_DS18S20;
+}
+
+/* Temperature in 1/16 C. A DS18S20 counts 0.5 C steps: drop the half bit and add the fraction
+ * from COUNT_REMAIN / COUNT_PER_C (datasheet: T = TEMP_READ - 0.25 + (CPC - CR) / CPC). */
+static int16_t raw_sixteenths(uint8_t family, const uint8_t sp[9])
+{
+    int16_t raw = (int16_t)(((uint16_t)sp[1] << 8U) | sp[0]);
+    if (family != DS_FAMILY_DS18S20) {
+        return raw;
+    }
+    uint8_t remain    = sp[6];
+    uint8_t countPerC = sp[7];
+    if (countPerC == 0U || remain > countPerC) {
+        return (int16_t)(raw * 8);
+    }
+    int32_t frac = (int32_t)((16U * (uint32_t)(countPerC - remain)) / countPerC);
+    return (int16_t)(((int32_t)raw & ~1) * 8 - 4 + frac);
+}
+
 void DsTable_Init(DsTable_t *p_t)
 {
     memset(p_t, 0, sizeof(*p_t));
@@ -47,6 +69,9 @@ static void slot_assign(DsSlot_t *p_s, const uint8_t rom[8])
 
 int8_t DsTable_ForRom(DsTable_t *p_t, const uint8_t rom[8])
 {
+    if (!DsFamilySupported(rom[0])) {
+        return -1;
+    }
     int8_t idx = find_rom(p_t, rom);
     if (idx < 0) {
         if (p_t->count >= DS18B20_MAX_SENSORS) {
@@ -102,6 +127,9 @@ void DsTable_ScanDone(DsTable_t *p_t, const uint8_t *p_roms, uint8_t n, uint32_t
 
     /* Known sensors keep their slots. */
     for (uint8_t r = 0U; r < n; r++) {
+        if (!DsFamilySupported(p_roms[r * 8U])) {
+            continue;
+        }
         int8_t idx = find_rom(p_t, &p_roms[r * 8U]);
         if (idx >= 0) {
             found[idx] = true;
@@ -168,7 +196,7 @@ DsReadResult_t DsTable_ApplyRead(DsTable_t *p_t, uint8_t slot, bool presence, co
         return DS_READ_FAIL;
     }
 
-    int16_t raw = (int16_t)(((uint16_t)sp[1] << 8U) | sp[0]);
+    int16_t raw = raw_sixteenths(p_s->rom[0], sp);
     if (raw == DS18B20_RAW_POWER_ON && !p_s->seen85) {
         p_s->seen85 = true;
         return DS_READ_SKIP;

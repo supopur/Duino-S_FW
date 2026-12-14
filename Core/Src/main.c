@@ -134,6 +134,9 @@ int main(void)
 
   /* Start 4-channel continuous ADC1 DMA into plc_adc_raw[] */
   HAL_ADC_Start_DMA(&hadc1, (uint32_t *)plc_adc_raw, 4);
+  /* The circular buffer is only read, nothing uses the ADC callbacks: without this the
+     half/complete interrupts fire about 100,000 times a second. Error interrupts stay on. */
+  __HAL_DMA_DISABLE_IT(hadc1.DMA_Handle, DMA_IT_HT | DMA_IT_TC);
 
   /* Start DAC channels 1 & 2 at safe 0V (direct 0..3.3V MCU pins) */
   HAL_DAC_Start(&hdac, DAC_CHANNEL_1);

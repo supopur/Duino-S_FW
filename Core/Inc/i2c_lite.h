@@ -3,7 +3,8 @@
 // Replaces the HAL's blocking/IT/DMA transfer functions (~6 KB) for the PLC's I2C1 users:
 // the BL24C256A EEPROM and the TMP75/BME280/SHT40 sensors. HAL_I2C_Init/DeInit still
 // configure the peripheral. Callers serialise bus access (plc_hal's EEPROM mutex).
-// Never call from an ISR.
+// Never call from an ISR. timeout_ms applies to each wait for a byte or bus event, not to
+// the whole transfer.
 
 #ifndef I2C_LITE_H
 #define I2C_LITE_H
@@ -38,6 +39,12 @@ HAL_StatusTypeDef I2C_Lite_Receive(I2C_HandleTypeDef *p_hi2c, uint16_t addr8Bit,
 
 // HAL_OK if the device ACKs its address (one attempt).
 HAL_StatusTypeDef I2C_Lite_IsDeviceReady(I2C_HandleTypeDef *p_hi2c, uint16_t addr8Bit, uint32_t timeout_ms);
+
+// Operations in a row that ended with the bus stuck (BUSY, timeout, bus error, lost
+// arbitration). A NACK does not count; any completed transfer resets it. The owner of the
+// bus runs a bus recovery when this climbs.
+uint8_t I2C_Lite_BusFaults(void);
+void    I2C_Lite_ClearBusFaults(void);
 
 #ifdef __cplusplus
 }

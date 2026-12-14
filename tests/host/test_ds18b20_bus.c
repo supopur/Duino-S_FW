@@ -272,6 +272,74 @@ static void test_table_full(void)
     CHECK_EQ(t.count, DS18B20_MAX_SENSORS);
 }
 
+/* A ROM of the given family. */
+static void make_family_rom(uint8_t rom[8], uint8_t family, uint8_t serial)
+{
+    make_rom(rom, serial);
+    rom[0] = family;
+    rom[7] = DsCrc8(rom, 7);
+}
+
+/* DS18S20 scratchpad: 0.5 C reading plus COUNT_REMAIN (COUNT_PER_C = 16). */
+static void make_s20_sp(uint8_t sp[9], int16_t halfDegrees, uint8_t countRemain)
+{
+    make_sp(sp, halfDegrees);
+    sp[6] = countRemain;
+    sp[7] = 0x10;
+    sp[8] = DsCrc8(sp, 8);
+}
+
+static void test_other_families_skipped(void)
+{
+    DsTable_t t;
+    DsTable_Init(&t);
+    uint8_t roms[4 * 8];
+    make_family_rom(&roms[0],  0x01, 1);              /* DS2401 serial number */
+    make_family_rom(&roms[8],  DS_FAMILY_DS1822, 2);
+    make_family_rom(&roms[16], 0x3B, 3);              /* DS1825: not supported */
+    make_family_rom(&roms[24], DS_FAMILY_DS18S20, 4);
+    DsTable_ScanDone(&t, roms, 4, 0);
+    CHECK_EQ(t.count, 2);
+    CHECK_EQ(serial_at(&t, 0), 2);
+    CHECK_EQ(serial_at(&t, 1), 4);
+    CHECK_EQ(DsTable_ForRom(&t, &roms[0]), -1);       /* ROM-addressed block on a non-sensor */
+    CHECK_EQ(t.count, 2);
+    CHECK(!DsFamilySupported(0x00));
+    CHECK(DsFamilySupported(DS_FAMILY_DS18B20));
+}
+
+static void test_ds18s20_count_remain(void)
+{
+    DsTable_t t;
+    DsTable_Init(&t);
+    uint8_t rom[8];
+    uint8_t sp[9];
+    make_family_rom(rom, DS_FAMILY_DS18S20, 5);
+    CHECK_EQ(DsTable_ForRom(&t, rom), 0);
+
+    make_s20_sp(sp, 0x0032, 0x0C);                    /* 25.0 C */
+    CHECK_EQ(DsTable_ApplyRead(&t, 0, true, sp), DS_READ_OK);
+    CHECK(fabsf(t.slots[0].tempC - 25.0f) < 0.001f);
+
+    make_s20_sp(sp, 0x0033, 0x04);                    /* 25 - 0.25 + 12/16 = 25.5 C */
+    DsTable_ApplyRead(&t, 0, true, sp);
+    CHECK(fabsf(t.slots[0].tempC - 25.5f) < 0.001f);
+
+    make_s20_sp(sp, (int16_t)0xFFFF, 0x08);           /* -1 - 0.25 + 8/16 = -0.75 C */
+    DsTable_ApplyRead(&t, 0, true, sp);
+    CHECK(fabsf(t.slots[0].tempC + 0.75f) < 0.001f);
+
+    make_s20_sp(sp, (int16_t)0xFFCE, 0x0C);           /* -25.0 C */
+    DsTable_ApplyRead(&t, 0, true, sp);
+    CHECK(fabsf(t.slots[0].tempC + 25.0f) < 0.001f);
+
+    /* Power-on value 0x00AA with COUNT_REMAIN 0x0C is 85.0 C: needs two reads like a DS18B20. */
+    make_s20_sp(sp, 0x00AA, 0x0C);
+    CHECK_EQ(DsTable_ApplyRead(&t, 0, true, sp), DS_READ_SKIP);
+    CHECK_EQ(DsTable_ApplyRead(&t, 0, true, sp), DS_READ_OK);
+    CHECK(fabsf(t.slots[0].tempC - 85.0f) < 0.001f);
+}
+
 int main(void)
 {
     RUN(test_first_use_scans_immediately);
@@ -289,5 +357,7 @@ int main(void)
     RUN(test_rescan_backoff_and_reset);
     RUN(test_tick_wraparound);
     RUN(test_table_full);
+    RUN(test_other_families_skipped);
+    RUN(test_ds18s20_count_remain);
     return TEST_EXIT();
 }

@@ -9,36 +9,74 @@
 
 typedef struct {
     I2C_TypeDef *p_i2c;
-    uint32_t     startMs;
-    uint32_t     timeout_ms;
+    uint32_t     timeout_ms;   // per wait, so a preempted task does not fail a healthy transfer
 } I2cOp_t;
 
-static bool op_expired(const I2cOp_t *p_op)
+// Consecutive operations that ended in a stuck bus (BUSY, timeout, bus error, lost arbitration).
+static volatile uint8_t g_i2c_lite_busFaults = 0U;
+
+static void note_bus_fault(void)
 {
-    return (HAL_GetTick() - p_op->startMs) > p_op->timeout_ms;
+    if (g_i2c_lite_busFaults < 255U) {
+        g_i2c_lite_busFaults++;
+    }
 }
 
-// Abandon a transfer: STOP, clear the error flags. The caller reports the error.
+static bool wait_expired(const I2cOp_t *p_op, uint32_t startMs)
+{
+    return (HAL_GetTick() - startMs) > p_op->timeout_ms;
+}
+
+// Abandon a transfer. ACK is cleared first so a read NACKs the byte in flight and the slave
+// releases SDA; otherwise it can hold SDA low and the STOP never happens. Bytes still
+// arriving are drained (that also ends a clock stretch) so the next transfer starts clean.
 static HAL_StatusTypeDef op_fail(const I2cOp_t *p_op, HAL_StatusTypeDef status)
 {
-    p_op->p_i2c->CR1 |= I2C_CR1_STOP;
-    p_op->p_i2c->SR1 &= ~(I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_OVR);
-    p_op->p_i2c->CR1 &= ~I2C_CR1_POS;
+    I2C_TypeDef *p_i2c = p_op->p_i2c;
+    p_i2c->CR1 &= ~I2C_CR1_ACK;
+    p_i2c->CR1 |= I2C_CR1_STOP;
+    uint32_t startMs = HAL_GetTick();
+    bool expired = false;
+    while (!expired) {
+        expired = wait_expired(p_op, startMs);
+        if ((p_i2c->SR1 & I2C_SR1_RXNE) != 0U) {
+            (void)p_i2c->DR;
+        }
+        if ((p_i2c->CR1 & I2C_CR1_STOP) == 0U) {
+            break;
+        }
+    }
+    if ((p_i2c->SR1 & I2C_SR1_RXNE) != 0U) {
+        (void)p_i2c->DR;
+    }
+    p_i2c->SR1 &= ~(I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_OVR);
+    p_i2c->CR1 &= ~I2C_CR1_POS;
     return status;
 }
 
 // Wait until all bits of mask are set in SR1. A NACK, bus error or lost arbitration fails.
+// The flag is checked once more after the timeout, so a wait preempted past it still succeeds.
 static HAL_StatusTypeDef wait_sr1(const I2cOp_t *p_op, uint32_t mask)
 {
-    while ((p_op->p_i2c->SR1 & mask) != mask) {
-        if ((p_op->p_i2c->SR1 & (I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO)) != 0U) {
+    uint32_t startMs = HAL_GetTick();
+    for (;;) {
+        bool expired = wait_expired(p_op, startMs);
+        uint32_t sr1 = p_op->p_i2c->SR1;
+        if ((sr1 & mask) == mask) {
+            return HAL_OK;
+        }
+        if ((sr1 & (I2C_SR1_BERR | I2C_SR1_ARLO)) != 0U) {
+            note_bus_fault();
             return op_fail(p_op, HAL_ERROR);
         }
-        if (op_expired(p_op)) {
+        if ((sr1 & I2C_SR1_AF) != 0U) {
+            return op_fail(p_op, HAL_ERROR);    // NACK: the bus itself works
+        }
+        if (expired) {
+            note_bus_fault();
             return op_fail(p_op, HAL_TIMEOUT);
         }
     }
-    return HAL_OK;
 }
 
 static void clear_addr(I2C_TypeDef *p_i2c)
@@ -52,8 +90,14 @@ static HAL_StatusTypeDef send_start_addr(const I2cOp_t *p_op, uint8_t addrByte, 
 {
     I2C_TypeDef *p_i2c = p_op->p_i2c;
     if (!repeated) {
-        while ((p_i2c->SR2 & I2C_SR2_BUSY) != 0U) {
-            if (op_expired(p_op)) {
+        uint32_t startMs = HAL_GetTick();
+        for (;;) {
+            bool expired = wait_expired(p_op, startMs);
+            if ((p_i2c->SR2 & I2C_SR2_BUSY) == 0U) {
+                break;
+            }
+            if (expired) {
+                note_bus_fault();
                 return HAL_BUSY;
             }
         }
@@ -83,12 +127,18 @@ static HAL_StatusTypeDef send_bytes(const I2cOp_t *p_op, const uint8_t *p_data, 
 // Wait for the STOP condition to finish so the next START is not issued too early.
 static HAL_StatusTypeDef wait_stop_done(const I2cOp_t *p_op)
 {
-    while ((p_op->p_i2c->CR1 & I2C_CR1_STOP) != 0U) {
-        if (op_expired(p_op)) {
+    uint32_t startMs = HAL_GetTick();
+    for (;;) {
+        bool expired = wait_expired(p_op, startMs);
+        if ((p_op->p_i2c->CR1 & I2C_CR1_STOP) == 0U) {
+            g_i2c_lite_busFaults = 0U;   // a completed transfer: the bus works
+            return HAL_OK;
+        }
+        if (expired) {
+            note_bus_fault();
             return HAL_TIMEOUT;
         }
     }
-    return HAL_OK;
 }
 
 // Called with ADDR set for a read address; receives lenBytes and generates STOP.
@@ -173,7 +223,7 @@ static HAL_StatusTypeDef write_mem_addr(const I2cOp_t *p_op, uint16_t addr8Bit, 
 
 static I2cOp_t op_begin(I2C_HandleTypeDef *p_hi2c, uint32_t timeout_ms)
 {
-    I2cOp_t op = {p_hi2c->Instance, HAL_GetTick(), timeout_ms};
+    I2cOp_t op = {p_hi2c->Instance, timeout_ms};
     return op;
 }
 
@@ -246,4 +296,14 @@ HAL_StatusTypeDef I2C_Lite_IsDeviceReady(I2C_HandleTypeDef *p_hi2c, uint16_t add
     clear_addr(op.p_i2c);
     op.p_i2c->CR1 |= I2C_CR1_STOP;
     return wait_stop_done(&op);
+}
+
+uint8_t I2C_Lite_BusFaults(void)
+{
+    return g_i2c_lite_busFaults;
+}
+
+void I2C_Lite_ClearBusFaults(void)
+{
+    g_i2c_lite_busFaults = 0U;
 }
