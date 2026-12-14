@@ -343,6 +343,35 @@ static void test_password_change_keeps_caller(void)
     CHECK_EQ(login(&g_b, "newpass123"), PROT_STATUS_OK);
 }
 
+static void test_get_info_capabilities(void)
+{
+    setup(PROT_TRANSPORT_TCP_IP, "admin");
+    CHECK_EQ(req(&g_a, PROT_OP_GET_INFO, NULL, 0U), PROT_STATUS_OK);
+    uint16_t payLen = read_u16_le(&g_tx[8]);
+    CHECK_EQ(payLen, 48U);
+    uint32_t caps = read_u32_le(&g_tx[10 + 44]);
+    CHECK_EQ(caps, PROT_CAP_MAC_FRAMING | PROT_CAP_UNIT_CFG_EXT | PROT_CAP_HTTP_ADMIN);
+}
+
+static void test_legacy_seq_wrap_rejected(void)
+{
+    setup(PROT_TRANSPORT_TCP_IP, "admin");
+    CHECK_EQ(login(&g_a, "admin"), PROT_STATUS_OK);
+    g_seq = 0xFFFEU;
+    CHECK_EQ(req_ex(&g_a, PROT_VERSION_1 | PROT_FLAG_ENCRYPTED, 0U, PROT_OP_VM_STATUS, NULL, 0U, false),
+             PROT_STATUS_OK);
+    CHECK_EQ(req_ex(&g_a, PROT_VERSION_1 | PROT_FLAG_ENCRYPTED, 0U, PROT_OP_VM_STATUS, NULL, 0U, false),
+             PROT_STATUS_OK);
+    /* g_seq has wrapped to 0: refused with ERR_AUTH and logged out so keystream never repeats. */
+    CHECK_EQ(req_ex(&g_a, PROT_VERSION_1 | PROT_FLAG_ENCRYPTED, 0U, PROT_OP_VM_STATUS, NULL, 0U, false),
+             PROT_STATUS_ERR_AUTH);
+    CHECK_EQ(req(&g_a, PROT_OP_VM_STATUS, NULL, 0U), PROT_STATUS_ERR_AUTH);
+    g_seq = 10U;
+    CHECK_EQ(login(&g_a, "admin"), PROT_STATUS_OK);
+    CHECK_EQ(req_ex(&g_a, PROT_VERSION_1 | PROT_FLAG_ENCRYPTED, 0U, PROT_OP_VM_STATUS, NULL, 0U, false),
+             PROT_STATUS_OK);
+}
+
 int main(void)
 {
     RUN(test_login_and_challenge_consumed);
@@ -355,5 +384,7 @@ int main(void)
     RUN(test_upload_busy_and_idle_timeout);
     RUN(test_watch_owed_slots);
     RUN(test_password_change_keeps_caller);
+    RUN(test_get_info_capabilities);
+    RUN(test_legacy_seq_wrap_rejected);
     return TEST_EXIT();
 }

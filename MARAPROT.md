@@ -18,12 +18,12 @@ Maximum frame size: `532` bytes (`10`-byte header + `520`-byte payload + `2`-byt
 | --- | --- | --- | --- |
 | `0` | 1 | `magic0` | `0x4D` (`'M'`) |
 | `1` | 1 | `magic1` | `0x50` (`'P'`) |
-| `2` | 1 | `verFlags` | High nibble: protocol version `0x10` (v1). Low nibble flags: `0x01` = Response (`PROT_FLAG_RESPONSE`), `0x02` = Error (`PROT_FLAG_ERROR`), `0x04` = Encrypted payload (`PROT_FLAG_ENCRYPTED`, section 5). |
+| `2` | 1 | `verFlags` | High nibble: protocol version `0x10` (v1). Low nibble flags: `0x01` = Response (`PROT_FLAG_RESPONSE`), `0x02` = Error (`PROT_FLAG_ERROR`), `0x04` = Legacy encrypted payload (`PROT_FLAG_ENCRYPTED`), `0x08` = Authenticated framing v2 (`PROT_FLAG_MAC`, section 5). `0x04` and `0x08` must not both be set. |
 | `3` | 1 | `stationId` | Station address (`0x00` = P2P, `0xFF` = Broadcast, `1..247` = RS-485 unit ID). |
 | `4` | 2 | `seqId` | Request sequence ID (`uint16_t`), echoed in response. |
 | `6` | 1 | `opcode` | Command opcode (`ProtOpcode_t`). |
 | `7` | 1 | `status` | Request: `0x00`. Response: `ProtStatus_t`. |
-| `8` | 2 | `payloadLen` | Payload length in bytes (`uint16_t`, `0..520`). |
+| `8` | 2 | `payloadLen` | Wire payload length in bytes (`uint16_t`, `0..520`). Under v2 framing (`0x08`), includes the `4`-byte `ctr` and `16`-byte `tag`, so plaintext is at most `500` bytes (`PROT_V2_MAX_PLAINTEXT_BYTES`). |
 | `10` | `payloadLen` | `payload` | Command-specific payload bytes. |
 | `10 + payloadLen` | 2 | `crc16` | CRC-16-CCITT (`poly = 0x1021`, `init = 0xFFFF`, no final XOR) computed over bytes `0 .. (9 + payloadLen)`. |
 
@@ -94,31 +94,39 @@ Connectivity and uptime check.
   - `[4..7]` `uint32_t uptime_ms`
 
 ### `0x02`: `PROT_OP_GET_INFO`
-Query device identity, transport MTU, and loaded program metadata.
+Query device identity, transport MTU, loaded program metadata, and firmware capabilities.
 - **Request:** Empty (`0` bytes).
-- **Response (`44` bytes):**
+- **Response (`48` bytes):**
   - `[0..1]` `uint16_t protoVersion` (`0x0001`)
   - `[2..3]` `uint16_t modelId`
   - `[4..7]` `uint32_t fwVersion`: `(major << 16) | (minor << 8) | patch`, e.g. `0x00010000` = 1.0.0
   - `[8]` `uint8_t transportKind` (`ProtTransportKind_t`)
-  - `[9..10]` `uint16_t maxMtuBytes`
+  - `[9..10]` `uint16_t maxMtuBytes` (wire payload limit, e.g. `512`)
   - `[11]` `uint8_t vmState` (`VmState_t`)
   - `[12..15]` `uint32_t imagePayloadCrc32` (`0` if no valid image)
   - `[16..19]` `uint32_t projectHash` (`0` if no valid image)
   - `[20..43]` `char[24]` null-terminated model name (`"Duino - S"`)
+  - `[44..47]` `uint32_t capabilities` bitmask:
+    - `0x00000001` (`PROT_CAP_MAC_FRAMING`): authenticated framing v2 (section 5)
+    - `0x00000002` (`PROT_CAP_UNIT_CFG_EXT`): extended unit configuration (`0x59`/`0x5A`)
+    - `0x00000004` (`PROT_CAP_HTTP_ADMIN`): HTTP nonce + `X-Admin-Auth`
 
 ### `0x03`: `PROT_OP_AUTH_CHALLENGE`
-Start a login. Allowed without login. See section 5.
+Start a login. Allowed without login (and in plaintext even when v2 framing is active). See section 5.
 - **Request:** Empty (`0` bytes).
 - **Response (`17` bytes):**
   - `[0]` `uint8_t authRequired` (`1` = a password is set, `0` = no password)
   - `[1..16]` `uint8_t[16]` challenge (random)
 
 ### `0x04`: `PROT_OP_AUTH_VERIFY`
-Finish a login. Allowed without login. See section 5.
-- **Request (`32` bytes):** `[0..31]` proof = `SHA-256(SHA-256(password || challenge) || challenge)`
-- **Response (`1` byte):** `[0]` `1`.
-- Errors: `ERR_AUTH` for a wrong proof or when no challenge is outstanding, `ERR_BUSY` during the lockout, `ERR_PARAM` for a payload under `32` bytes. With no password set the request always succeeds.
+Finish a login and optionally negotiate authenticated framing v2. Allowed without login on unauthenticated/legacy sessions (once v2 is active, plaintext `AUTH_VERIFY` is rejected until logout or `ctr` exhaustion). See section 5.
+- **Request (`32` or `33` bytes):**
+  - `[0..31]` proof = `SHA-256(SHA-256(password || challenge) || challenge)`
+  - `[32]` (optional) `uint8_t framingRequest`: `1` asks for authenticated framing v2; `0` or omitted keeps legacy framing.
+- **Response (`1` or `2` bytes):**
+  - Legacy session (`framingRequest != 1`, `reqLen == 32`, or no password set): `1` byte `[0] = 1`.
+  - v2 active (`framingRequest == 1` and a password is set): `2` bytes `[0] = 1`, `[1] = 1`.
+- Errors: `ERR_AUTH` for a wrong proof or when no challenge is outstanding, `ERR_BUSY` during the failed-login lockout, `ERR_PARAM` for a payload under `32` bytes. With no password set the request always succeeds as a legacy plaintext session (`[0] = 1`).
 
 ### `0x10`: `PROT_OP_VM_STATUS`
 Query VM runtime state, E-STOP status, scan counters, and fault info.
@@ -153,7 +161,7 @@ Begin uploading an `MFLW` bytecode image (stops VM and clears current valid-imag
   - `[0..3]` `uint32_t totalBytes` (`VM_HEADER_SIZE_BYTES .. VM_MAX_IMAGE_BYTES`)
   - `[4..7]` `uint32_t expectedCrc32` (CRC-32 over full image)
 - **Response (`2` bytes):**
-  - `[0..1]` `uint16_t maxChunkBytes` (`maxMtuBytes - 4`)
+  - `[0..1]` `uint16_t maxChunkBytes`: `maxPlaintext - 4` (`maxMtuBytes - 4` in legacy sessions; `maxMtuBytes - 24` when authenticated framing v2 is active, e.g. `488` for a `512`-byte MTU)
 - `PROT_STATUS_ERR_BUSY` while another transport has an upload in progress (all transports share one image buffer). The same transport may restart its own upload.
 - An upload that receives no `UPLOAD_BEGIN` or `UPLOAD_CHUNK` for `10` s (`PROT_UPLOAD_IDLE_MS`), or whose TCP connection closes, is aborted: the VM stays `STOPPED` with no valid program until a complete upload commits. The program stored in EEPROM is overwritten chunk by chunk, so after an aborted upload the unit also boots with no program.
 
@@ -176,7 +184,7 @@ Verify full image CRC-32, validate `MFLW` header/image, and optionally start VM.
 - `PROT_STATUS_ERR_STATE` if not all bytes arrived, `PROT_STATUS_ERR_CRC` if the image CRC-32 does not match, `PROT_STATUS_ERR_PARAM` for any `MFLW` header or payload error. The upload ends in every case.
 
 ### `0x30`: `PROT_OP_WATCH_SUBSCRIBE`
-Configure slot watch list (up to `256` slots in total, `PROT_MAX_WATCH_SLOTS`; send more than `250` in several frames with `mode = 1`).
+Configure slot watch list (up to `256` slots in total, `PROT_MAX_WATCH_SLOTS` — fixed at `256` to fit the `64` KB CCMRAM budget across protocol instances; send more than one frame's worth in several frames with `mode = 1`, e.g. `<= 250` per frame in legacy or `<= 244` per frame in v2 at `512`-byte MTU).
 - **Request (`3 + 2 * count` bytes):**
   - `[0]` `uint8_t mode`: `0` = replace list, `1` = append to existing list
   - `[1..2]` `uint16_t count`
@@ -190,9 +198,9 @@ Configure slot watch list (up to `256` slots in total, `PROT_MAX_WATCH_SLOTS`; s
 Poll subscribed slots that changed or are still owed to the host.
 - **Request (`0`, `2` or `4` bytes):**
   - `[0..1]` (optional) `uint16_t ackEpoch`: the `newEpoch` of the last response received (`0` forces a full snapshot)
-  - `[2..3]` (optional) `uint16_t maxBytes`, ignored (the response is capped at `maxMtuBytes`)
+  - `[2..3]` (optional) `uint16_t maxBytes`, ignored (the response plaintext is capped at `maxMtuBytes`, or `maxMtuBytes - 20` under v2 framing)
 - **Delivery:** a slot is sent when its value differs from the value last sent, or when it is owed. Every newly subscribed slot is owed once. When `ackEpoch` is `0` or does not match the current epoch (the host missed a response), every slot becomes owed. Slots that do not fit in one response stay owed and go out in the next polls, which start where the previous response stopped. A host that always acknowledges the last epoch it received therefore ends up with every current value.
-- **Response (`6 + ...` bytes, capped at `maxMtuBytes`):**
+- **Response (`6 + ...` bytes, capped at `maxMtuBytes` or `maxMtuBytes - 20` under v2):**
   - `[0..1]` `uint16_t newEpoch`
   - `[2]` `uint8_t runState`
   - `[3]` `uint8_t estopActive`
@@ -204,7 +212,7 @@ Read an arbitrary list of VM slots in one frame.
 - **Request (`2 + 2 * count` bytes):**
   - `[0..1]` `uint16_t count`
   - `[2..]` `uint16_t[count]` slot IDs
-- **Response (`2 + ...` bytes, capped at `maxMtuBytes`):**
+- **Response (`2 + ...` bytes, capped at `maxMtuBytes` or `maxMtuBytes - 20` under v2):**
   - `[0..1]` `uint16_t emittedCount`
   - `[2..]` repeated `emittedCount` entries of `{ uint16_t slotId, uint8_t rawVal[slotSize] }`
 
@@ -362,12 +370,25 @@ Send ACK and jump into the STM32F407 internal ROM USB DFU bootloader (`0x1FFF000
 - A session ends as described in section 3 (Sessions), and when the password is set, changed or cleared from another transport.
 - With no password set, login is not needed and `AUTH_VERIFY` always succeeds. No session key is derived, so hosts send plaintext.
 
-### Encryption
-- Optional. After a successful login the host may set `PROT_FLAG_ENCRYPTED` on requests; the PLC then encrypts the response payload too and sets the flag. Plaintext requests are still accepted after login.
-- An encrypted request without a logged-in session returns `PROT_STATUS_ERR_AUTH`.
+### Authenticated Framing v2 (`PROT_FLAG_MAC`, `0x08`)
+Recommended for all clients when `GET_INFO` advertises `PROT_CAP_MAC_FRAMING` (`0x00000001`). See [docs/maraprot-v2-client.md](docs/maraprot-v2-client.md) for full byte layouts and fixed test vectors.
+- **Negotiation:** After `AUTH_CHALLENGE`, send `AUTH_VERIFY` with `33` bytes (`proof[32] || 0x01`). The PLC activates v2 and replies `[0x01, 0x01]` (`2` bytes). Legacy `32`-byte `AUTH_VERIFY` requests receive `[0x01]` (`1` byte) and stay on legacy framing.
+- **Key derivation:** From `K = sessionKey = SHA-256(password || challenge)`:
+  - `macKey = HMAC-SHA256(K, "MaraProt mac v2")` (15 ASCII bytes, no NUL)
+  - `encKey = HMAC-SHA256(K, "MaraProt enc v2")` (15 ASCII bytes, no NUL)
+- **Wire format:** `verFlags = 0x10 | 0x08` (`0x18` for request; plus `0x01` / `0x02` for responses/errors). Wire payload (`payloadLen = 20 + N`, max `520`, so plaintext `N <= 500` and `<= maxMtuBytes - 20`) is:
+  `ctr (uint32 LE) || ciphertext (N bytes) || tag (16 bytes)`. CRC-16 covers the whole frame as usual.
+- **Counters & direction:** `dir = 0x01` for requests, `0x02` for responses. Client `ctr` starts at `1` after login and must strictly increase on every v2 request (`ctr <= lastCtr` is rejected with `ERR_AUTH`, no state change). Responses echo the request's `ctr`. Once `ctr = 0xFFFFFFFF` is reached, the session is logged out after sending that reply and the client must log in again.
+- **Keystream & MAC:** Keystream block `i = 0, 1, ...` is `HMAC-SHA256(encKey, dir || ctr(4 LE) || i(2 LE))`, XORed with plaintext. `tag` is the first `16` bytes of `HMAC-SHA256(macKey, dir || header[0..9] || ctr(4 LE) || ciphertext)`.
+- **Enforcement:** Once v2 is active on a session, every frame except `PING`, `GET_INFO`, and `AUTH_CHALLENGE` must be valid v2; plaintext protected opcodes, legacy `0x04` frames, bad tags, or stale counters get a plaintext `ERR_AUTH` reply with no session state change.
+
+### Legacy Encryption (`PROT_FLAG_ENCRYPTED`, `0x04`)
+- Accepted only on legacy sessions (where v2 was not negotiated). After a successful login the host may set `PROT_FLAG_ENCRYPTED` on requests; the PLC then encrypts the response payload too and sets the flag. Plaintext requests are still accepted on legacy sessions.
+- An encrypted request without a logged-in session (or on an active v2 session) returns `PROT_STATUS_ERR_AUTH`.
 - Only the payload is encrypted; the header and CRC are not, and the CRC covers the encrypted bytes as sent.
 - Keystream: for block `b = 0, 1, ...` of `32` bytes, `SHA-256(sessionKey || seqLo || seqHi || dir || b)`, XORed with the payload. `dir` is `0x01` for requests and `0x02` for responses; `seqLo, seqHi` is the frame's `seqId`.
-- The scheme has no message authentication and the keystream repeats when `seqId` wraps; it hides values from casual sniffing, not from an active attacker.
+- **Sequence wrap protection:** To prevent keystream reuse when the 16-bit `seqId` wraps, a legacy encrypted session rejects any encrypted frame whose `seqId <= lastEncryptedSeqId` with `PROT_STATUS_ERR_AUTH` and logs out the session, requiring a fresh login (`AUTH_CHALLENGE` + `AUTH_VERIFY`) to derive a new `sessionKey`.
+- Legacy XOR encryption has no message authentication; new clients should use authenticated framing v2.
 
 ---
 

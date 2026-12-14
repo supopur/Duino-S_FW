@@ -18,11 +18,21 @@ extern "C" {
 #define PROT_FLAG_RESPONSE         0x01U
 #define PROT_FLAG_ERROR            0x02U
 #define PROT_FLAG_ENCRYPTED        0x04U
+#define PROT_FLAG_MAC              0x08U
 #define PROT_HEADER_BYTES          10U
 #define PROT_CRC_BYTES             2U
 #define PROT_OVERHEAD_BYTES        (PROT_HEADER_BYTES + PROT_CRC_BYTES)
 #define PROT_MAX_PAYLOAD_BYTES     520U
 #define PROT_MAX_FRAME_BYTES       (PROT_OVERHEAD_BYTES + PROT_MAX_PAYLOAD_BYTES)
+#define PROT_V2_CTR_BYTES          4U
+#define PROT_V2_TAG_BYTES          16U
+#define PROT_V2_OVERHEAD_BYTES     (PROT_V2_CTR_BYTES + PROT_V2_TAG_BYTES)
+#define PROT_V2_MAX_PLAINTEXT_BYTES (PROT_MAX_PAYLOAD_BYTES - PROT_V2_OVERHEAD_BYTES)
+#define PROT_V2_FRAMING_LEGACY     0U
+#define PROT_V2_FRAMING_V2         1U
+#define PROT_CAP_MAC_FRAMING       0x00000001U
+#define PROT_CAP_UNIT_CFG_EXT      0x00000002U
+#define PROT_CAP_HTTP_ADMIN        0x00000004U
 #define PROT_MAX_WATCH_SLOTS       256U
 #define PROT_STATION_P2P           0x00U
 #define PROT_STATION_BROADCAST     0xFFU
@@ -260,10 +270,18 @@ typedef struct {
     bool            authChallengeValid;
     bool            replyEncrypted;
     bool            replySuppressed;
+    bool            framingV2;
+    bool            replyV2;
+    bool            legacyEncSeen;
     uint8_t         authFailCount;
+    uint16_t        legacyLastSeq;
     uint32_t        authLockUntilMs;
+    uint32_t        v2LastCtr;
+    uint32_t        replyV2Ctr;
     uint8_t         authChallenge[PROT_AUTH_CHALLENGE_BYTES];
     uint8_t         sessionKey[PROT_AUTH_KEY_BYTES];
+    uint8_t         v2MacKey[PROT_AUTH_KEY_BYTES];
+    uint8_t         v2EncKey[PROT_AUTH_KEY_BYTES];
     char            password[PROT_MAX_PASSWORD_BYTES + 1U];
     ProtUnitConfig_t unitConfig;
 } ProtInstance_t;

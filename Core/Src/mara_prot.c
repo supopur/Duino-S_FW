@@ -20,6 +20,8 @@
 
 /* One upload at a time: every transport writes the same imageBuf and EEPROM image area. */
 static ProtInstance_t *s_uploadOwner = NULL;
+/* Active dispatch_frame target: password-save logouts spare the caller's own session. */
+static ProtInstance_t *s_dispatchOwner = NULL;
 
 static void prot_crypt_payload(const uint8_t key[32], uint16_t seqId, uint8_t dir, uint8_t *p_data, uint16_t len)
 {
@@ -34,6 +36,60 @@ static void prot_crypt_payload(const uint8_t key[32], uint16_t seqId, uint8_t di
             p_data[offset] ^= stream[i];
         }
     }
+}
+
+static void prot_v2_compute_tag(const uint8_t macKey[PROT_AUTH_KEY_BYTES], uint8_t dir,
+                                const uint8_t hdr[PROT_HEADER_BYTES],
+                                const uint8_t ctrLe[PROT_V2_CTR_BYTES],
+                                const uint8_t *p_cipher, uint16_t cipherLen,
+                                uint8_t outTag[MARA_SHA256_BYTES])
+{
+    MaraHmac_t hmac;
+    MaraHmac_Init(&hmac, macKey, PROT_AUTH_KEY_BYTES);
+    MaraHmac_Update(&hmac, &dir, 1U);
+    MaraHmac_Update(&hmac, hdr, PROT_HEADER_BYTES);
+    MaraHmac_Update(&hmac, ctrLe, PROT_V2_CTR_BYTES);
+    if (cipherLen > 0U && p_cipher != NULL) {
+        MaraHmac_Update(&hmac, p_cipher, cipherLen);
+    }
+    MaraHmac_Final(&hmac, outTag);
+}
+
+static void prot_v2_crypt(const uint8_t encKey[PROT_AUTH_KEY_BYTES], uint8_t dir,
+                          uint32_t ctr, uint8_t *p_data, uint16_t len)
+{
+    uint8_t msg[1U + PROT_V2_CTR_BYTES + 2U];
+    uint8_t stream[MARA_SHA256_BYTES];
+    msg[0] = dir;
+    msg[1] = (uint8_t)(ctr & 0xFFU);
+    msg[2] = (uint8_t)((ctr >> 8U) & 0xFFU);
+    msg[3] = (uint8_t)((ctr >> 16U) & 0xFFU);
+    msg[4] = (uint8_t)((ctr >> 24U) & 0xFFU);
+
+    uint16_t offset = 0U;
+    uint16_t blk    = 0U;
+    while (offset < len) {
+        msg[5] = (uint8_t)(blk & 0xFFU);
+        msg[6] = (uint8_t)((blk >> 8U) & 0xFFU);
+        blk++;
+        MaraHmac_Sha256(encKey, PROT_AUTH_KEY_BYTES, msg, sizeof(msg), stream);
+        for (uint16_t i = 0U; i < MARA_SHA256_BYTES && offset < len; i++, offset++) {
+            p_data[offset] ^= stream[i];
+        }
+    }
+    memset(stream, 0, sizeof(stream));
+}
+
+static uint16_t prot_max_plaintext_bytes(const ProtInstance_t *p_prot)
+{
+    uint16_t mtu = p_prot->transport.maxMtuBytes;
+    if (mtu > PROT_MAX_PAYLOAD_BYTES) {
+        mtu = PROT_MAX_PAYLOAD_BYTES;
+    }
+    if (p_prot->replyV2) {
+        return (mtu > PROT_V2_OVERHEAD_BYTES) ? (uint16_t)(mtu - PROT_V2_OVERHEAD_BYTES) : 0U;
+    }
+    return mtu;
 }
 
 #if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
@@ -88,8 +144,7 @@ static void upload_end(ProtInstance_t *p_prot)
 static void send_response(ProtInstance_t *p_prot, uint16_t seqId, uint8_t opcode,
                           ProtStatus_t status, uint16_t payloadLen)
 {
-    if (p_prot->transport.tx_send == NULL || payloadLen > PROT_MAX_PAYLOAD_BYTES ||
-        p_prot->replySuppressed) {
+    if (p_prot->transport.tx_send == NULL || p_prot->replySuppressed) {
         return;
     }
 
@@ -97,10 +152,37 @@ static void send_response(ProtInstance_t *p_prot, uint16_t seqId, uint8_t opcode
     if (status != PROT_STATUS_OK) {
         verFlags |= PROT_FLAG_ERROR;
     }
-    if (p_prot->replyEncrypted && p_prot->authValid && payloadLen > 0U) {
-        prot_crypt_payload(p_prot->sessionKey, seqId, PROT_CRYPT_DIR_RESP,
-                           &p_prot->txBuf[PROT_HEADER_BYTES], payloadLen);
-        verFlags |= PROT_FLAG_ENCRYPTED;
+
+    uint16_t wireLen = payloadLen;
+    if (p_prot->replyV2 && p_prot->authValid) {
+        if (payloadLen > PROT_V2_MAX_PLAINTEXT_BYTES) {
+            status     = PROT_STATUS_ERR_PARAM;
+            verFlags  |= PROT_FLAG_ERROR;
+            payloadLen = 0U;
+        }
+        wireLen = (uint16_t)(PROT_V2_OVERHEAD_BYTES + payloadLen);
+        if (payloadLen > 0U) {
+            memmove(&p_prot->txBuf[PROT_HEADER_BYTES + PROT_V2_CTR_BYTES],
+                    &p_prot->txBuf[PROT_HEADER_BYTES], payloadLen);
+        }
+        write_u32_le(&p_prot->txBuf[PROT_HEADER_BYTES], p_prot->replyV2Ctr);
+        if (payloadLen > 0U) {
+            prot_v2_crypt(p_prot->v2EncKey, PROT_CRYPT_DIR_RESP, p_prot->replyV2Ctr,
+                          &p_prot->txBuf[PROT_HEADER_BYTES + PROT_V2_CTR_BYTES], payloadLen);
+        }
+        verFlags |= PROT_FLAG_MAC;
+    } else {
+        if (payloadLen > PROT_MAX_PAYLOAD_BYTES) {
+            status     = PROT_STATUS_ERR_PARAM;
+            verFlags  |= PROT_FLAG_ERROR;
+            payloadLen = 0U;
+            wireLen    = 0U;
+        }
+        if (p_prot->replyEncrypted && p_prot->authValid && payloadLen > 0U) {
+            prot_crypt_payload(p_prot->sessionKey, seqId, PROT_CRYPT_DIR_RESP,
+                               &p_prot->txBuf[PROT_HEADER_BYTES], payloadLen);
+            verFlags |= PROT_FLAG_ENCRYPTED;
+        }
     }
 
     p_prot->txBuf[0] = PROT_MAGIC_0;
@@ -110,9 +192,20 @@ static void send_response(ProtInstance_t *p_prot, uint16_t seqId, uint8_t opcode
     write_u16_le(&p_prot->txBuf[4], seqId);
     p_prot->txBuf[6] = opcode;
     p_prot->txBuf[7] = (uint8_t)status;
-    write_u16_le(&p_prot->txBuf[8], payloadLen);
+    write_u16_le(&p_prot->txBuf[8], wireLen);
 
-    uint16_t crcPos = (uint16_t)(PROT_HEADER_BYTES + payloadLen);
+    if ((verFlags & PROT_FLAG_MAC) != 0U) {
+        uint8_t tag[MARA_SHA256_BYTES];
+        prot_v2_compute_tag(p_prot->v2MacKey, PROT_CRYPT_DIR_RESP, p_prot->txBuf,
+                            &p_prot->txBuf[PROT_HEADER_BYTES],
+                            &p_prot->txBuf[PROT_HEADER_BYTES + PROT_V2_CTR_BYTES],
+                            payloadLen, tag);
+        memcpy(&p_prot->txBuf[PROT_HEADER_BYTES + PROT_V2_CTR_BYTES + payloadLen],
+               tag, PROT_V2_TAG_BYTES);
+        memset(tag, 0, sizeof(tag));
+    }
+
+    uint16_t crcPos = (uint16_t)(PROT_HEADER_BYTES + wireLen);
     uint16_t crc    = PROT_CalcCrc16(p_prot->txBuf, crcPos);
     write_u16_le(&p_prot->txBuf[crcPos], crc);
 
@@ -132,7 +225,7 @@ static void handle_ping(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p
 static void handle_get_info(ProtInstance_t *p_prot, uint16_t seqId)
 {
     uint8_t *p_out = &p_prot->txBuf[PROT_HEADER_BYTES];
-    memset(p_out, 0, 44U);
+    memset(p_out, 0, 48U);
 
     write_u16_le(&p_out[0], 0x0001U);
     write_u16_le(&p_out[2], p_prot->transport.modelId);
@@ -143,8 +236,9 @@ static void handle_get_info(ProtInstance_t *p_prot, uint16_t seqId)
     write_u32_le(&p_out[12], p_prot->p_vm->hasValidImage ? p_prot->p_vm->header.payloadCrc32 : 0U);
     write_u32_le(&p_out[16], p_prot->p_vm->hasValidImage ? p_prot->p_vm->header.projectHash : 0U);
     strncpy((char *)&p_out[20], PROT_MODEL_NAME, PROT_MODEL_NAME_BYTES - 1U);
+    write_u32_le(&p_out[44], PROT_CAP_MAC_FRAMING | PROT_CAP_UNIT_CFG_EXT | PROT_CAP_HTTP_ADMIN);
 
-    send_response(p_prot, seqId, PROT_OP_GET_INFO, PROT_STATUS_OK, 44U);
+    send_response(p_prot, seqId, PROT_OP_GET_INFO, PROT_STATUS_OK, 48U);
 }
 
 static void handle_vm_status(ProtInstance_t *p_prot, uint16_t seqId)
@@ -232,7 +326,8 @@ static void handle_upload_begin(ProtInstance_t *p_prot, uint16_t seqId, const ui
     p_prot->uploadLastMs          = prot_now_ms(p_prot);
     s_uploadOwner                 = p_prot;
 
-    uint16_t maxChunk = (uint16_t)(p_prot->transport.maxMtuBytes - 4U);
+    uint16_t maxPlain = prot_max_plaintext_bytes(p_prot);
+    uint16_t maxChunk = (maxPlain > 4U) ? (uint16_t)(maxPlain - 4U) : 0U;
     write_u16_le(&p_prot->txBuf[PROT_HEADER_BYTES], maxChunk);
     send_response(p_prot, seqId, PROT_OP_VM_UPLOAD_BEGIN, PROT_STATUS_OK, 2U);
 }
@@ -338,10 +433,7 @@ static void handle_watch_poll(ProtInstance_t *p_prot, uint16_t seqId, const uint
     uint8_t *p_out      = &p_prot->txBuf[PROT_HEADER_BYTES];
     uint16_t pos        = 6U;
     uint16_t emitted    = 0U;
-    uint16_t maxPayload = p_prot->transport.maxMtuBytes;
-    if (maxPayload > PROT_MAX_PAYLOAD_BYTES) {
-        maxPayload = PROT_MAX_PAYLOAD_BYTES;
-    }
+    uint16_t maxPayload = prot_max_plaintext_bytes(p_prot);
 
     // A forced poll means the host missed a response: every slot is owed until it has been
     // sent, so slots cut off by the MTU go out in the next polls even if they do not change.
@@ -407,15 +499,16 @@ static void handle_slot_read_batch(ProtInstance_t *p_prot, uint16_t seqId, const
         return;
     }
 
-    uint8_t *p_out   = &p_prot->txBuf[PROT_HEADER_BYTES];
-    uint16_t pos     = 2U;
-    uint16_t emitted = 0U;
+    uint8_t *p_out      = &p_prot->txBuf[PROT_HEADER_BYTES];
+    uint16_t pos        = 2U;
+    uint16_t emitted    = 0U;
+    uint16_t maxPayload = prot_max_plaintext_bytes(p_prot);
     uint8_t  curRaw[VM_MAX_SLOT_BYTES];
 
     for (uint16_t i = 0U; i < count; i++) {
         uint16_t slotId = read_u16_le(&p_req[2U + (i * 2U)]);
         uint8_t  valLen = VM_ReadSlotRaw(p_prot->p_vm, slotId, curRaw);
-        if (valLen == 0U || (pos + 2U + valLen) > p_prot->transport.maxMtuBytes) {
+        if (valLen == 0U || (pos + 2U + valLen) > maxPayload) {
             break;
         }
         write_u16_le(&p_out[pos], slotId);
@@ -476,10 +569,16 @@ static void handle_auth_challenge(ProtInstance_t *p_prot, uint16_t seqId)
 
 static void handle_auth_verify(ProtInstance_t *p_prot, uint16_t seqId, const uint8_t *p_req, uint16_t reqLen)
 {
-    p_prot->replyEncrypted = false;
     if (!p_prot->authRequired) {
         p_prot->authValid          = true;
         p_prot->authChallengeValid = false;
+        p_prot->framingV2          = false;
+        p_prot->legacyEncSeen      = false;
+        p_prot->legacyLastSeq      = 0U;
+        p_prot->v2LastCtr          = 0U;
+        memset(p_prot->sessionKey, 0, sizeof(p_prot->sessionKey));
+        memset(p_prot->v2MacKey, 0, sizeof(p_prot->v2MacKey));
+        memset(p_prot->v2EncKey, 0, sizeof(p_prot->v2EncKey));
         p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
         send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 1U);
         return;
@@ -506,28 +605,52 @@ static void handle_auth_verify(ProtInstance_t *p_prot, uint16_t seqId, const uin
     uint8_t expected[PROT_AUTH_KEY_BYTES];
     uint16_t pwLen = (uint16_t)strlen(p_prot->password);
     MaraSha256_Two((const uint8_t *)p_prot->password, pwLen,
-               p_prot->authChallenge, PROT_AUTH_CHALLENGE_BYTES, sessionKey);
+                   p_prot->authChallenge, PROT_AUTH_CHALLENGE_BYTES, sessionKey);
     MaraSha256_Two(sessionKey, PROT_AUTH_KEY_BYTES,
-               p_prot->authChallenge, PROT_AUTH_CHALLENGE_BYTES, expected);
+                   p_prot->authChallenge, PROT_AUTH_CHALLENGE_BYTES, expected);
 
-    uint8_t diff = 0U;
-    for (uint8_t i = 0U; i < PROT_AUTH_KEY_BYTES; i++) {
-        diff |= (uint8_t)(expected[i] ^ p_req[i]);
-    }
-    if (diff != 0U) {
+    if (!MaraCrypto_Equal(expected, p_req, PROT_AUTH_KEY_BYTES)) {
         // A wrong proof does not end an existing session either (same reason as above).
         p_prot->authFailCount++;
         if (p_prot->authFailCount >= PROT_AUTH_MAX_FAILS) {
             p_prot->authLockUntilMs = nowMs + PROT_AUTH_LOCKOUT_MS;
         }
+        memset(sessionKey, 0, sizeof(sessionKey));
+        memset(expected, 0, sizeof(expected));
         send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_ERR_AUTH, 0U);
         return;
     }
+
+    bool wantV2 = (reqLen >= (PROT_AUTH_KEY_BYTES + 1U) && p_req[PROT_AUTH_KEY_BYTES] == PROT_V2_FRAMING_V2);
+    // Reply before rotating keys in case AUTH_VERIFY itself was sent over an active v2/encrypted session.
+    if (wantV2) {
+        p_prot->txBuf[PROT_HEADER_BYTES + 0U] = 1U;
+        p_prot->txBuf[PROT_HEADER_BYTES + 1U] = PROT_V2_FRAMING_V2;
+        send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 2U);
+    } else {
+        p_prot->txBuf[PROT_HEADER_BYTES + 0U] = 1U;
+        send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 1U);
+    }
+
     memcpy(p_prot->sessionKey, sessionKey, PROT_AUTH_KEY_BYTES);
     p_prot->authFailCount = 0U;
-    p_prot->authValid = true;
-    p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
-    send_response(p_prot, seqId, PROT_OP_AUTH_VERIFY, PROT_STATUS_OK, 1U);
+    p_prot->authValid     = true;
+    p_prot->legacyEncSeen = false;
+    p_prot->legacyLastSeq = 0U;
+    p_prot->v2LastCtr     = 0U;
+    if (wantV2) {
+        MaraHmac_Sha256(p_prot->sessionKey, PROT_AUTH_KEY_BYTES,
+                        (const uint8_t *)"MaraProt mac v2", 15U, p_prot->v2MacKey);
+        MaraHmac_Sha256(p_prot->sessionKey, PROT_AUTH_KEY_BYTES,
+                        (const uint8_t *)"MaraProt enc v2", 15U, p_prot->v2EncKey);
+        p_prot->framingV2 = true;
+    } else {
+        memset(p_prot->v2MacKey, 0, sizeof(p_prot->v2MacKey));
+        memset(p_prot->v2EncKey, 0, sizeof(p_prot->v2EncKey));
+        p_prot->framingV2 = false;
+    }
+    memset(sessionKey, 0, sizeof(sessionKey));
+    memset(expected, 0, sizeof(expected));
 }
 
 static void handle_unit_config_get(ProtInstance_t *p_prot, uint16_t seqId)
@@ -794,6 +917,8 @@ static void dispatch_frame(ProtInstance_t *p_prot)
     }
 
     p_prot->replyEncrypted = false;
+    p_prot->replyV2        = false;
+    p_prot->replyV2Ctr     = 0U;
     uint16_t crcCalc = PROT_CalcCrc16(p_prot->rxBuf, (uint16_t)(PROT_HEADER_BYTES + payloadLen));
     uint16_t crcRx   = read_u16_le(&p_prot->rxBuf[PROT_HEADER_BYTES + payloadLen]);
     if (crcCalc != crcRx) {
@@ -819,15 +944,81 @@ static void dispatch_frame(ProtInstance_t *p_prot)
         p_prot->replySuppressed = true;
     }
 
-    if ((verFlags & PROT_FLAG_ENCRYPTED) != 0U) {
+    bool isV2        = ((verFlags & PROT_FLAG_MAC) != 0U);
+    bool isLegacyEnc = ((verFlags & PROT_FLAG_ENCRYPTED) != 0U);
+    if (isV2 && isLegacyEnc) {
+        send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+        return;
+    }
+
+    if (p_prot->framingV2) {
         if (!p_prot->authValid) {
             send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
             return;
         }
-        if (payloadLen > 0U) {
-            prot_crypt_payload(p_prot->sessionKey, seqId, PROT_CRYPT_DIR_REQ, p_payload, payloadLen);
+        if (!isV2) {
+            /* AUTH_VERIFY stays plaintext: a client that restarted has lost the keys, and over
+             * USB or RS485 the session outlives it. A proof needs a fresh challenge and the
+             * password; a wrong one changes nothing here. */
+            if (isLegacyEnc ||
+                (opcode != PROT_OP_PING && opcode != PROT_OP_GET_INFO &&
+                 opcode != PROT_OP_AUTH_CHALLENGE && opcode != PROT_OP_AUTH_VERIFY)) {
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+                return;
+            }
+        } else {
+            if (payloadLen < PROT_V2_OVERHEAD_BYTES) {
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+                return;
+            }
+            uint32_t       ctr      = read_u32_le(&p_payload[0]);
+            uint16_t       plainLen = (uint16_t)(payloadLen - PROT_V2_OVERHEAD_BYTES);
+            uint8_t       *p_cipher = &p_payload[PROT_V2_CTR_BYTES];
+            const uint8_t *p_rxTag  = &p_payload[PROT_V2_CTR_BYTES + plainLen];
+            uint8_t        calcTag[MARA_SHA256_BYTES];
+
+            prot_v2_compute_tag(p_prot->v2MacKey, PROT_CRYPT_DIR_REQ, p_prot->rxBuf,
+                                &p_payload[0], p_cipher, plainLen, calcTag);
+            if (!MaraCrypto_Equal(calcTag, p_rxTag, PROT_V2_TAG_BYTES) ||
+                ctr <= p_prot->v2LastCtr) {
+                memset(calcTag, 0, sizeof(calcTag));
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+                return;
+            }
+            memset(calcTag, 0, sizeof(calcTag));
+
+            p_prot->v2LastCtr = ctr;
+            if (plainLen > 0U) {
+                prot_v2_crypt(p_prot->v2EncKey, PROT_CRYPT_DIR_REQ, ctr, p_cipher, plainLen);
+            }
+            p_payload          = p_cipher;
+            payloadLen         = plainLen;
+            p_prot->replyV2    = true;
+            p_prot->replyV2Ctr = ctr;
         }
-        p_prot->replyEncrypted = true;
+    } else {
+        if (isV2) {
+            send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+            return;
+        }
+        if (isLegacyEnc) {
+            if (!p_prot->authValid) {
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+                return;
+            }
+            if (p_prot->legacyEncSeen && seqId <= p_prot->legacyLastSeq) {
+                /* Prevent 16-bit seq wrap or replay from reusing a legacy XOR keystream. */
+                PROT_Logout(p_prot);
+                send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_AUTH, 0U);
+                return;
+            }
+            p_prot->legacyEncSeen = true;
+            p_prot->legacyLastSeq = seqId;
+            if (payloadLen > 0U) {
+                prot_crypt_payload(p_prot->sessionKey, seqId, PROT_CRYPT_DIR_REQ, p_payload, payloadLen);
+            }
+            p_prot->replyEncrypted = true;
+        }
     }
 
     if (p_prot->authRequired && !p_prot->authValid &&
@@ -837,6 +1028,8 @@ static void dispatch_frame(ProtInstance_t *p_prot)
         return;
     }
 
+    ProtInstance_t *prevOwner = s_dispatchOwner;
+    s_dispatchOwner = p_prot;
     switch (opcode) {
         case PROT_OP_PING:             handle_ping(p_prot, seqId, p_payload, payloadLen); break;
         case PROT_OP_GET_INFO:         handle_get_info(p_prot, seqId); break;
@@ -977,6 +1170,12 @@ static void dispatch_frame(ProtInstance_t *p_prot)
             send_response(p_prot, seqId, opcode, PROT_STATUS_ERR_OPCODE, 0U);
             break;
     }
+    s_dispatchOwner = prevOwner;
+
+    if (p_prot->framingV2 && p_prot->v2LastCtr == UINT32_MAX) {
+        /* 32-bit counter reached its maximum; require a fresh login before any more commands. */
+        PROT_Logout(p_prot);
+    }
 }
 
 uint16_t PROT_CalcCrc16(const uint8_t *p_data, uint16_t lenBytes)
@@ -1035,14 +1234,23 @@ bool PROT_Init(ProtInstance_t *p_prot, VmInstance_t *p_vm, const ProtTransport_t
 
 void PROT_Logout(ProtInstance_t *p_prot)
 {
-    if (p_prot == NULL) {
+    if (p_prot == NULL || p_prot == s_dispatchOwner) {
         return;
     }
     // authValid false also when no password is set: plaintext still passes the gate, but an
-    // encrypted frame needs a fresh AUTH_VERIFY instead of reusing a stale session key.
+    // encrypted/v2 frame needs a fresh AUTH_VERIFY instead of reusing stale session keys.
     p_prot->authValid          = false;
     p_prot->authChallengeValid = false;
     p_prot->replyEncrypted     = false;
+    p_prot->framingV2          = false;
+    p_prot->replyV2            = false;
+    p_prot->legacyEncSeen      = false;
+    p_prot->legacyLastSeq      = 0U;
+    p_prot->v2LastCtr          = 0U;
+    p_prot->replyV2Ctr         = 0U;
+    memset(p_prot->sessionKey, 0, sizeof(p_prot->sessionKey));
+    memset(p_prot->v2MacKey, 0, sizeof(p_prot->v2MacKey));
+    memset(p_prot->v2EncKey, 0, sizeof(p_prot->v2EncKey));
 }
 
 void PROT_ResetSession(ProtInstance_t *p_prot)
