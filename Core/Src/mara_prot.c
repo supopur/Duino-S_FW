@@ -680,16 +680,19 @@ static void handle_unit_config_set(ProtInstance_t *p_prot, uint16_t seqId, const
         p_prot->authRequired = (p_prot->password[0] != '\0');
     }
 
-    p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
-    send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET, PROT_STATUS_OK, 1U);
-
+    /* Save first so an EEPROM failure reaches MaraFlow as ERR_STORAGE. */
+    bool saved = true;
     if (p_prot->transport.unit_config_saved != NULL) {
         // A password change logs out every transport; the session that made it stays logged
         // in (MaraFlow writes the Modbus and MQTT maps right after, on the same connection).
         bool wasValid = p_prot->authValid;
-        p_prot->transport.unit_config_saved(&p_prot->unitConfig, p_prot->password);
+        saved = p_prot->transport.unit_config_saved(&p_prot->unitConfig, p_prot->password);
         p_prot->authValid = wasValid;
     }
+
+    p_prot->txBuf[PROT_HEADER_BYTES] = 1U;
+    send_response(p_prot, seqId, PROT_OP_UNIT_CONFIG_SET,
+                  saved ? PROT_STATUS_OK : PROT_STATUS_ERR_STORAGE, saved ? 1U : 0U);
 }
 
 static void copy_cstr_field(char *p_dst, const uint8_t *p_src, size_t fieldBytes)

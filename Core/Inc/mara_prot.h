@@ -222,7 +222,7 @@ typedef struct {
     void                (*enter_dfu)(void);   /* NULL: DFU refused on this transport */
     uint32_t            (*rng_next)(void);
     const char         *p_password;
-    void                (*unit_config_saved)(const ProtUnitConfig_t *p_cfg, const char *p_password);
+    bool                (*unit_config_saved)(const ProtUnitConfig_t *p_cfg, const char *p_password);   /* false: EEPROM write failed */
     uint8_t             (*modbus_map_get)(ProtModbusMapEntry_t *p_outEntries, uint8_t maxEntries);
     bool                (*modbus_map_set)(const ProtModbusMapEntry_t *p_entries, uint8_t count);
     bool                (*mqtt_config_get)(ProtMqttConfig_t *p_outCfg, ProtMqttStatus_t *p_outStatus);

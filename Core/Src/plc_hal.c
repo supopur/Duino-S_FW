@@ -15,6 +15,7 @@
 #include "lwip/tcp.h"
 #include "lwip/tcpip.h"
 #include "main.h"
+#include "modbus_rtu.h"
 #include "mqtt_pub.h"
 #include "rest_client.h"
 #include "rng.h"
@@ -49,7 +50,7 @@ _Static_assert(PLC_HAL_MODEL_ID == 0x0407U, "update the model in g_plc_hal_fwVer
 #define PLC_ETH_TCP_PORT         5020U
 #define PLC_MODE_HOLD_MS         10000U
 #define PLC_HAL_RET_SLOTS        64U
-#define MODBUS_MASTER_MAX_SLOTS  16U
+#define MODBUS_MASTER_MAX_SLOTS  32U   /* 32 B each; MaraFlow should warn above this many distinct requests */
 
 typedef enum {
     DIO_MODE_UNCONFIGURED = 0,
@@ -243,6 +244,20 @@ static uint32_t tim_clock_hz(TIM_HandleTypeDef *p_htim)
     return (clk.APB1CLKDivider == RCC_HCLK_DIV1) ? pclk1 : (2U * pclk1);
 }
 
+/* Keeps other tasks from running while interrupts stay on: for GPIO config read-modify-writes and
+ * multi-step resets the VM task must not see half done. No-op before the scheduler starts. */
+static int32_t task_lock(void)
+{
+    return (osKernelGetState() == osKernelRunning) ? osKernelLock() : -1;
+}
+
+static void task_unlock(int32_t prevLock)
+{
+    if (prevLock >= 0) {
+        (void)osKernelRestoreLock(prevLock);
+    }
+}
+
 static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
 {
     if (dioNum >= PLC_DIO_MAX_INDEX || kDioMap[dioNum].p_port == NULL) {
@@ -260,6 +275,7 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
     gpioInit.Pin  = kDioMap[dioNum].pin;
     gpioInit.Pull = GPIO_NOPULL;
 
+    int32_t lock = task_lock();
     if (targetMode == DIO_MODE_INPUT) {
         gpioInit.Mode = GPIO_MODE_INPUT;
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
@@ -278,6 +294,7 @@ static void ensure_dio_mode(uint16_t dioNum, PlcDioMode_t targetMode)
         gpioInit.Alternate = kDioMap[dioNum].altGpioAf;
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
     }
+    task_unlock(lock);
 
     g_plc_hal_dioMode[dioNum] = targetMode;
 }
@@ -323,7 +340,10 @@ typedef struct {
     volatile uint32_t phaseAcc;     /* 32-bit DDS phase accumulator */
     volatile uint8_t  coilPhase;
     volatile uint8_t  stepPinState;
+    volatile uint8_t  dirLevel;     /* DIR level last written; PLC_STEPPER_DIR_UNKNOWN after a stop */
 } PlcStepperAxis_t;
+
+#define PLC_STEPPER_DIR_UNKNOWN 0xFFU
 
 typedef struct {
     volatile uint8_t  configured;
@@ -417,6 +437,9 @@ static void motion_timer_set_running(bool run)
     }
 }
 
+/* Stops every axis but keeps positions, encoder counts and the axis setup: a STOP to RUN is a warm
+ * restart (VM RAM kept), and a Web HMI flash write pauses a running program. Only a new program
+ * (reset_shield_peripherals) or the block's Rst input zeroes them. */
 static void stop_all_motion_axes(void)
 {
     motion_timer_set_running(false);
@@ -425,10 +448,12 @@ static void stop_all_motion_axes(void)
         if (ax->configured != 0U) {
             ax->busy       = 0U;
             ax->curSpeedHz = 0.0f;
+            ax->dirLevel   = PLC_STEPPER_DIR_UNKNOWN;   /* safe-output code may drive DIR low */
             if (ax->kind == 0U) {
                 apply_coil_pattern(ax, 0U);
             } else {
                 fast_dio_write(ax->pins[0], 0U);
+                ax->stepPinState = 0U;
                 if (ax->pins[2] < PLC_DIO_MAX_INDEX) {
                     uint8_t enOff = ((ax->subMode & 0x01U) != 0U) ? 1U : 0U;
                     fast_dio_write(ax->pins[2], enOff);
@@ -436,6 +461,11 @@ static void stop_all_motion_axes(void)
             }
         }
     }
+}
+
+static void reset_motion_state(void)
+{
+    motion_timer_set_running(false);
     memset(g_plc_hal_steppers, 0, sizeof(g_plc_hal_steppers));
     memset(g_plc_hal_encoders, 0, sizeof(g_plc_hal_encoders));
 }
@@ -502,6 +532,15 @@ void PLC_HAL_MotionTimerIsr(void)
         uint32_t prevAcc = ax->phaseAcc;
         ax->phaseAcc = prevAcc + inc;
         if (ax->phaseAcc < prevAcc) {
+            uint8_t dirLevel = (stepDir > 0) ? 1U : 0U;
+            if (ax->kind == 1U && ax->dirLevel != dirLevel) {
+                /* DIR changes: set it now and step on the next tick, so the driver gets at least
+                 * 50 us of DIR setup (TB6600 / DM542 need about 5 us). */
+                fast_dio_write(ax->pins[1], dirLevel);
+                ax->dirLevel = dirLevel;
+                ax->phaseAcc = 0xFFFFFFFFU;
+                continue;
+            }
             /* Step pulse! */
             if (ax->kind == 0U) {
                 uint8_t period = 4U;
@@ -514,7 +553,6 @@ void PLC_HAL_MotionTimerIsr(void)
                 uint8_t pat = coil_pattern_for_phase(ax->subMode, ax->coilPhase, &period);
                 apply_coil_pattern(ax, pat);
             } else {
-                fast_dio_write(ax->pins[1], (stepDir > 0) ? 1U : 0U);
                 fast_dio_write(ax->pins[0], 1U);
                 ax->stepPinState = 1U;
             }
@@ -614,9 +652,12 @@ static bool hal_stepper_update(uint8_t axisIdx, uint8_t kind, uint8_t subMode, u
             ax->busy    = (run != 0U && ax->targetSpeedHz > 0.0f) ? 1U : 0U;
             ax->done    = 0U;
         } else if (ctrlMode == 1U) {
-            /* Absolute position mode */
+            /* Absolute position mode: 64-bit target and pos are shared with the TIM5 ISR */
+            __disable_irq();
             ax->targetSteps = target;
-            if (run != 0U && ax->pos != target && ax->targetSpeedHz > 0.0f) {
+            bool atTarget   = (ax->pos == target);
+            __enable_irq();
+            if (run != 0U && !atTarget && ax->targetSpeedHz > 0.0f) {
                 ax->busy = 1U;
                 ax->done = 0U;
             } else if (run == 0U) {
@@ -693,10 +734,12 @@ static bool hal_encoder_poll(uint8_t encIdx, uint8_t mode, uint16_t pinA, uint16
             gi.Pull      = GPIO_PULLUP;
             gi.Speed     = GPIO_SPEED_FREQ_HIGH;
             gi.Alternate = af;
+            int32_t lock = task_lock();
             gi.Pin       = kDioMap[pinA].pin;
             HAL_GPIO_Init(kDioMap[pinA].p_port, &gi);
             gi.Pin       = kDioMap[pinB].pin;
             HAL_GPIO_Init(kDioMap[pinB].p_port, &gi);
+            task_unlock(lock);
             g_plc_hal_dioMode[pinA] = DIO_MODE_ENCODER_AF;
             g_plc_hal_dioMode[pinB] = DIO_MODE_ENCODER_AF;
 
@@ -854,7 +897,9 @@ static bool hal_int_capture_poll(uint16_t dioNum, uint8_t capMode, uint8_t edgeM
         gpioInit.Pin  = kDioMap[dioNum].pin;
         gpioInit.Mode = targetItMode;
         gpioInit.Pull = GPIO_NOPULL;
+        int32_t lock = task_lock();
         HAL_GPIO_Init(kDioMap[dioNum].p_port, &gpioInit);
+        task_unlock(lock);
         g_plc_hal_dioMode[dioNum] = DIO_MODE_EXTI;
 
         __disable_irq();
@@ -994,6 +1039,40 @@ static void stop_all_pwm_outputs(void)
     }
 }
 
+/* A hardware encoder (hal_encoder_poll) turns TIM3/TIM4 into an input-capture counter. Once no
+ * encoder uses the timer, put back what MX_TIMx_Init and HAL_TIM_PWM_Start set up: PWM1 with
+ * preload on all four channels, outputs enabled, internal clock. */
+static void pwm_timer_restore_after_encoder(TIM_HandleTypeDef *p_htim)
+{
+    TIM_TypeDef *tim = p_htim->Instance;
+    if ((tim != TIM3 && tim != TIM4) || (tim->SMCR & TIM_SMCR_SMS) == 0U) {
+        return;
+    }
+    for (uint8_t i = 0U; i < 4U; i++) {
+        const PlcEncoderInst_t *e = &g_plc_hal_encoders[i];
+        if (e->configured != 0U && e->hwMode != 0U && ((e->pinA == 4U) ? TIM4 : TIM3) == tim) {
+            return;
+        }
+    }
+    const uint32_t ocPwm1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1 | TIM_CCMR1_OC1PE |
+                            TIM_CCMR1_OC2M_2 | TIM_CCMR1_OC2M_1 | TIM_CCMR1_OC2PE;
+    tim->CR1   = 0U;
+    tim->SMCR  = 0U;
+    tim->CCMR1 = ocPwm1;
+    tim->CCMR2 = ocPwm1;   /* same bit layout for CH3/CH4 */
+    tim->CCR1  = 0U;
+    tim->CCR2  = 0U;
+    tim->CCR3  = 0U;
+    tim->CCR4  = 0U;
+    tim->CCER  = TIM_CCER_CC1E | TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E;
+    tim->CNT   = 0U;
+    tim->CR1   = TIM_CR1_ARPE | TIM_CR1_CEN;
+    int bi = tim_bank_index(p_htim);
+    if (bi >= 0) {
+        g_plc_hal_timFreqHz[bi] = -1.0f;   /* PSC/ARR hold encoder values: force a recompute */
+    }
+}
+
 static uint8_t hal_pwm_set(uint16_t channel, uint8_t modeFlags, float freqHz, float dutyPct, uint8_t enabled)
 {
     uint16_t dioNum = channel;
@@ -1084,6 +1163,7 @@ static uint8_t hal_pwm_set(uint16_t channel, uint8_t modeFlags, float freqHz, fl
         }
     }
 
+    pwm_timer_restore_after_encoder(p_htim);
     ensure_dio_mode(dioNum, pwmMode);
 
     int bankIdx = tim_bank_index(p_htim);
@@ -1252,15 +1332,62 @@ static void eeprom_unlock(void)
 // 9 SCL clocks plus STOP (in MX_I2C1_Init), then a fresh peripheral. Call with the EEPROM lock.
 static void recover_i2c1(void)
 {
+    /* MX_I2C1_Init reconfigures GPIOB, which DIO14 shares; about 0.3 ms of bus recovery. */
+    int32_t lock = task_lock();
     HAL_I2C_DeInit(&hi2c1);
     MX_I2C1_Init();
+    task_unlock(lock);
 }
+
+static void ensure_eeprom_ready(void);
+
+/* Caller holds the EEPROM lock. An EEPROM that failed to answer at boot (or after a failed header
+ * write) is probed again, so one bad moment does not turn persistence off until the next reboot. */
+static bool eeprom_probe_locked(void)
+{
+    if (!g_plc_hal_eepromReady) {
+        ensure_eeprom_ready();
+    }
+    return g_plc_hal_eepromReady;
+}
+
+/* Writes a record (with one bus recovery and retry) and reports the result. A failure leaves the
+ * EEPROM enabled, so the next save tries again. */
+static bool eeprom_update_record(uint16_t addr, const void *p_rec, size_t lenBytes)
+{
+    eeprom_lock();
+    bool ok = eeprom_probe_locked();
+    if (ok) {
+        Bl24c256aStatus_t st = BL24C256A_Update(&g_plc_hal_eeprom, addr, (const uint8_t *)p_rec, lenBytes);
+        if (st != BL24C256A_OK) {
+            recover_i2c1();
+            st = BL24C256A_Update(&g_plc_hal_eeprom, addr, (const uint8_t *)p_rec, lenBytes);
+        }
+        ok = (st == BL24C256A_OK);
+    }
+    eeprom_unlock();
+    return ok;
+}
+
+/* Retentive slots are written per EEPROM page: the slots that share a page go out in one page
+ * write. A page is rewritten at most once every PLC_HAL_RET_FLUSH_MIN_MS, so a value that changes
+ * every scan costs at most 1440 page writes a day, about two years of the 10^6-cycle endurance
+ * (5 s gave weeks). The price is up to 60 s of changes lost on a power cut; FLUSH_RETENTIVE,
+ * REBOOT and ENTER_DFU write without waiting. */
+#define PLC_HAL_RET_FLUSH_MIN_MS  60000U
+#define PLC_HAL_RET_PAGE_BASE     (PLC_HAL_EEPROM_RET_ADDR / BL24C256A_PAGE_SIZE)
+#define PLC_HAL_RET_PAGE_OF(slot) ((uint16_t)(((PLC_HAL_EEPROM_RET_ADDR + (uint32_t)(slot) * 8U) / \
+                                               BL24C256A_PAGE_SIZE) - PLC_HAL_RET_PAGE_BASE))
+#define PLC_HAL_RET_PAGES         (PLC_HAL_RET_PAGE_OF(PLC_HAL_RET_SLOTS - 1U) + 1U)
+#define PLC_HAL_RET_PAGE_SLOTS    (BL24C256A_PAGE_SIZE / 8U)
+_Static_assert((PLC_HAL_EEPROM_RET_ADDR % 8U) == 0U, "retentive slots must not straddle EEPROM pages");
+_Static_assert((PLC_HAL_EEPROM_RET_ADDR + PLC_HAL_RET_SLOTS * 8U) <= PLC_HAL_EEPROM_RET_HDR_ADDR,
+               "retentive slots overlap their header");
 
 static uint64_t          g_plc_hal_retRam[PLC_HAL_RET_SLOTS];
 static volatile bool     g_plc_hal_retDirty[PLC_HAL_RET_SLOTS];
-static uint32_t          g_plc_hal_retLastFlushMs[PLC_HAL_RET_SLOTS];
+static uint32_t          g_plc_hal_retLastFlushMs[PLC_HAL_RET_PAGES];   /* 0 = flush now */
 static bool              g_plc_hal_retHeaderWritten = false;
-#define PLC_HAL_RET_FLUSH_MIN_MS 5000U
 
 static void retentive_load_from_eeprom(void)
 {
@@ -1286,41 +1413,122 @@ static void retentive_load_from_eeprom(void)
     eeprom_unlock();
 }
 
-static void retentive_flush_one_dirty(void)
+static void ret_page_slots(uint16_t page, uint16_t *p_first, uint16_t *p_count)
 {
-    if (!g_plc_hal_eepromReady) {
-        return;
+    uint32_t pageAddr = (PLC_HAL_RET_PAGE_BASE + (uint32_t)page) * BL24C256A_PAGE_SIZE;
+    uint32_t first    = (pageAddr > PLC_HAL_EEPROM_RET_ADDR) ? ((pageAddr - PLC_HAL_EEPROM_RET_ADDR) / 8U) : 0U;
+    uint32_t end      = (pageAddr + BL24C256A_PAGE_SIZE - PLC_HAL_EEPROM_RET_ADDR) / 8U;
+    if (end > PLC_HAL_RET_SLOTS) {
+        end = PLC_HAL_RET_SLOTS;
     }
-    uint32_t nowMs = HAL_GetTick();
-    for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
-        if (g_plc_hal_retDirty[i] &&
-            (g_plc_hal_retLastFlushMs[i] == 0U || (nowMs - g_plc_hal_retLastFlushMs[i]) >= PLC_HAL_RET_FLUSH_MIN_MS)) {
-            uint64_t val = g_plc_hal_retRam[i];
-            g_plc_hal_retDirty[i]       = false;
-            g_plc_hal_retLastFlushMs[i] = nowMs;
-            uint32_t addr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)i * sizeof(uint64_t));
-            if ((addr + sizeof(uint64_t)) <= PLC_HAL_EEPROM_RET_HDR_ADDR) {
-                eeprom_lock();
-                if (!g_plc_hal_retHeaderWritten) {
-                    /* Initialize untouched slots to 0 before marking header valid */
-                    uint64_t zeroVal = 0ULL;
-                    for (uint16_t j = 0U; j < PLC_HAL_RET_SLOTS; j++) {
-                        uint32_t zAddr = PLC_HAL_EEPROM_RET_ADDR + ((uint32_t)j * sizeof(uint64_t));
-                        uint64_t v = (j == i) ? val : g_plc_hal_retRam[j];
-                        BL24C256A_Update(&g_plc_hal_eeprom, (uint16_t)zAddr, (const uint8_t *)&v, sizeof(zeroVal));
-                    }
-                    PlcEepromRetHeader_t hdr = { .magic = PLC_HAL_EEPROM_RET_MAGIC, .version = 1U };
-                    if (BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_RET_HDR_ADDR, &hdr) == BL24C256A_OK) {
-                        g_plc_hal_retHeaderWritten = true;
-                    }
-                } else {
-                    BL24C256A_Update(&g_plc_hal_eeprom, (uint16_t)addr, (const uint8_t *)&val, sizeof(val));
-                }
-                eeprom_unlock();
-            }
-            break;
+    *p_first = (uint16_t)first;
+    *p_count = (uint16_t)(end - first);
+}
+
+static bool ret_page_dirty(uint16_t page)
+{
+    uint16_t first = 0U;
+    uint16_t count = 0U;
+    ret_page_slots(page, &first, &count);
+    for (uint16_t j = 0U; j < count; j++) {
+        if (g_plc_hal_retDirty[first + j]) {
+            return true;
         }
     }
+    return false;
+}
+
+/* Caller holds the EEPROM lock. The snapshot and the clearing of the dirty flags are one step, so a
+ * VM write during the EEPROM write marks the slot dirty again; a failed write re-marks the slots. */
+static bool retentive_write_page_locked(uint16_t page)
+{
+    uint16_t first = 0U;
+    uint16_t count = 0U;
+    ret_page_slots(page, &first, &count);
+    uint64_t vals[PLC_HAL_RET_PAGE_SLOTS];
+    bool     wasDirty[PLC_HAL_RET_PAGE_SLOTS];
+
+    int32_t lock = task_lock();
+    for (uint16_t j = 0U; j < count; j++) {
+        vals[j]     = g_plc_hal_retRam[first + j];
+        wasDirty[j] = g_plc_hal_retDirty[first + j];
+        g_plc_hal_retDirty[first + j] = false;
+    }
+    task_unlock(lock);
+
+    uint16_t addr = (uint16_t)(PLC_HAL_EEPROM_RET_ADDR + (uint32_t)first * 8U);
+    size_t   len  = (size_t)count * 8U;
+    Bl24c256aStatus_t st = BL24C256A_Update(&g_plc_hal_eeprom, addr, (const uint8_t *)vals, len);
+    if (st != BL24C256A_OK) {
+        recover_i2c1();
+        st = BL24C256A_Update(&g_plc_hal_eeprom, addr, (const uint8_t *)vals, len);
+    }
+    if (st != BL24C256A_OK) {
+        for (uint16_t j = 0U; j < count; j++) {
+            if (wasDirty[j]) {
+                g_plc_hal_retDirty[first + j] = true;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+/* Caller holds the EEPROM lock. Writes every dirty page, or every page and then the header the
+ * first time (untouched slots must hold their RAM value, 0, before the header marks them valid). */
+static bool retentive_write_all_locked(void)
+{
+    bool ok = true;
+    for (uint16_t p = 0U; p < PLC_HAL_RET_PAGES; p++) {
+        if (!g_plc_hal_retHeaderWritten || ret_page_dirty(p)) {
+            ok = retentive_write_page_locked(p) && ok;
+        }
+    }
+    if (!g_plc_hal_retHeaderWritten) {
+        PlcEepromRetHeader_t hdr = { .magic = PLC_HAL_EEPROM_RET_MAGIC, .version = 1U };
+        if (ok && BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_RET_HDR_ADDR, &hdr) == BL24C256A_OK) {
+            g_plc_hal_retHeaderWritten = true;
+        } else {
+            ok = false;
+            for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
+                g_plc_hal_retDirty[i] = true;   /* retry the whole first write later */
+            }
+        }
+    }
+    return ok;
+}
+
+static void retentive_flush_one_dirty(void)
+{
+    uint32_t nowMs = HAL_GetTick();
+    for (uint16_t p = 0U; p < PLC_HAL_RET_PAGES; p++) {
+        if (!ret_page_dirty(p) ||
+            (g_plc_hal_retLastFlushMs[p] != 0U && (nowMs - g_plc_hal_retLastFlushMs[p]) < PLC_HAL_RET_FLUSH_MIN_MS)) {
+            continue;
+        }
+        eeprom_lock();
+        if (eeprom_probe_locked()) {
+            if (g_plc_hal_retHeaderWritten) {
+                (void)retentive_write_page_locked(p);
+            } else {
+                (void)retentive_write_all_locked();
+            }
+        }
+        eeprom_unlock();
+        /* Also after a failure: retry after the interval, not on every 1 ms comm cycle. */
+        g_plc_hal_retLastFlushMs[p] = (nowMs != 0U) ? nowMs : 1U;
+        break;
+    }
+}
+
+/* Writes every dirty slot now, ignoring the rate limit: before a reboot or DFU. */
+static void retentive_flush_all(void)
+{
+    eeprom_lock();
+    if (eeprom_probe_locked()) {
+        (void)retentive_write_all_locked();
+    }
+    eeprom_unlock();
 }
 
 static void hal_retentive_write(uint16_t paramId, uint64_t rawBits)
@@ -1601,6 +1809,21 @@ static void start_rs485_rx_dma(void)
     HAL_UART_Receive_DMA(&huart3, g_plc_hal_rs485RxBuf, PLC_HAL_RS485_RX_BUF_SIZE);
 }
 
+static volatile bool g_plc_hal_rs485RxErr = false;   /* set by HAL_UART_ErrorCallback */
+
+/* True when RS485 RX DMA has to be restarted: it stopped (HAL ends DMA reception on a line error),
+ * or the error callback flagged the ring. Tasks only: the ISR never touches the RX tail. */
+static bool rs485_rx_needs_restart(void)
+{
+    if (g_plc_hal_rs485RxErr) {
+        g_plc_hal_rs485RxErr = false;
+        if (huart3.RxState == HAL_UART_STATE_BUSY_RX) {
+            HAL_UART_AbortReceive(&huart3);
+        }
+    }
+    return huart3.RxState != HAL_UART_STATE_BUSY_RX;
+}
+
 static void rs485_apply_uart_config(void)
 {
     uint8_t idx = (g_plc_hal_unitConfig.rs485BaudIndex <= 7U) ? g_plc_hal_unitConfig.rs485BaudIndex : 4U;
@@ -1665,6 +1888,16 @@ static uint16_t        g_mbMasterExpectedLen = 8U;
 static uint8_t         g_mbMasterCurSlave = 1U;
 static uint8_t         g_mbMasterCurFc = 0x03U;
 static bool            g_mbMasterCurIsWrite = false;
+static uint32_t        g_mbMasterTimeoutMs = 120U;
+static uint32_t        g_mbMasterIdleCyc = 0U;     /* DWT cycle count when the bus last went quiet */
+
+/* Microseconds since a DWT cycle count; exact across the 32-bit counter wrap. */
+static uint32_t dwt_elapsed_us(uint32_t startCyc)
+{
+    uint32_t mhz = SystemCoreClock / 1000000U;
+    if (mhz == 0U) { mhz = 168U; }
+    return (DWT->CYCCNT - startCyc) / mhz;
+}
 
 static void modbus_rtu_master_reset_all(void)
 {
@@ -1704,13 +1937,23 @@ static void modbus_rtu_master_step(void)
         g_mbMasterState = MB_MASTER_IDLE;
         return;
     }
-    if (huart3.RxState != HAL_UART_STATE_BUSY_RX) {
+    if (rs485_rx_needs_restart()) {
         start_rs485_rx_dma();
     }
 
     if (g_mbMasterState == MB_MASTER_IDLE) {
         if (HAL_UART_GetState(&huart3) == HAL_UART_STATE_BUSY_TX ||
             HAL_UART_GetState(&huart3) == HAL_UART_STATE_BUSY_TX_RX) {
+            return;
+        }
+        /* The bus must be silent for t3.5 before a request; a late reply restarts the gap. */
+        uint16_t idleHead = rs485_rx_head();
+        if (idleHead != g_plc_hal_rs485RxTail) {
+            g_plc_hal_rs485RxTail = idleHead;
+            g_mbMasterIdleCyc     = DWT->CYCCNT;
+            return;
+        }
+        if (dwt_elapsed_us(g_mbMasterIdleCyc) < MbRtu_T35Us(huart3.Init.BaudRate)) {
             return;
         }
         int8_t found = -1;
@@ -1789,6 +2032,7 @@ static void modbus_rtu_master_step(void)
             p_slot->err = -1;
             p_slot->ret = -1;
             p_slot->pending = false;
+            g_mbMasterIdleCyc = DWT->CYCCNT;
             return;
         }
 
@@ -1797,6 +2041,8 @@ static void modbus_rtu_master_step(void)
         g_mbMasterCurFc       = fc;
         g_mbMasterCurIsWrite  = isWrite;
         g_mbMasterExpectedLen = isWrite ? 8U : ((fc == 0x01U || fc == 0x02U) ? 6U : (is32Bit ? 9U : 7U));
+        /* 120 ms of slave turnaround plus the time both frames take on the wire */
+        g_mbMasterTimeoutMs   = 120U + MbRtu_WireMs((uint32_t)reqLen + g_mbMasterExpectedLen, huart3.Init.BaudRate);
         g_mbMasterRxCount     = 0U;
         g_mbMasterStartMs     = HAL_GetTick();
         g_mbMasterState       = MB_MASTER_WAIT_RX;
@@ -1820,6 +2066,7 @@ static void modbus_rtu_master_step(void)
             p_slot->ret = -1;
             p_slot->pending = false;
             g_mbMasterState = MB_MASTER_IDLE;
+            g_mbMasterIdleCyc = DWT->CYCCNT;
             return;
         }
     }
@@ -1853,14 +2100,16 @@ static void modbus_rtu_master_step(void)
         }
         p_slot->pending = false;
         g_mbMasterState = MB_MASTER_IDLE;
+        g_mbMasterIdleCyc = DWT->CYCCNT;
         return;
     }
 
-    if ((HAL_GetTick() - g_mbMasterStartMs) >= 120U) {
+    if ((HAL_GetTick() - g_mbMasterStartMs) >= g_mbMasterTimeoutMs) {
         p_slot->err = -1;
         p_slot->ret = -1;
         p_slot->pending = false;
         g_mbMasterState = MB_MASTER_IDLE;
+        g_mbMasterIdleCyc = DWT->CYCCNT;
     }
 }
 
@@ -1916,13 +2165,47 @@ static const ProtModbusMapEntry_t *find_modbus_map_entry(uint8_t table, uint16_t
     return NULL;
 }
 
+/* Pin level as read by the input register, whatever the pin's mode. Unlike hal_di_read it never
+ * reconfigures the pin, which would glitch an output or break PWM, encoder or stepper pins. */
+static uint8_t dio_read_level(uint16_t idx)
+{
+    return ((kDioMap[idx].p_port->IDR & kDioMap[idx].pin) != 0U) ? 1U : 0U;
+}
+
+/* A Modbus write may drive a pin only if that keeps it a plain output: never a PWM, capture,
+ * peripheral, encoder or stepper pin. */
+static bool modbus_dio_writable(uint16_t idx)
+{
+    PlcDioMode_t m = g_plc_hal_dioMode[idx];
+    if (m != DIO_MODE_UNCONFIGURED && m != DIO_MODE_INPUT && m != DIO_MODE_OUTPUT) {
+        return false;
+    }
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        const PlcStepperAxis_t *ax = &g_plc_hal_steppers[i];
+        uint8_t nPins = (ax->kind == 0U) ? 5U : 3U;
+        for (uint8_t k = 0U; ax->configured != 0U && k < nPins; k++) {
+            if (ax->pins[k] == idx) {
+                return false;
+            }
+        }
+    }
+    for (uint8_t i = 0U; i < 4U; i++) {
+        const PlcEncoderInst_t *e = &g_plc_hal_encoders[i];
+        if (e->configured != 0U && (e->pinA == idx || e->pinB == idx)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool read_mapped_bit(const ProtModbusMapEntry_t *e, uint8_t *p_out)
 {
     uint16_t idx = e->targetIdx;
     switch (e->targetKind) {
         case PROT_MB_TARGET_DI:
-            *p_out = hal_di_read(idx);
-            return (idx < PLC_DIO_MAX_INDEX && kDioMap[idx].p_port != NULL);
+            if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
+            *p_out = dio_read_level(idx);
+            return true;
         case PROT_MB_TARGET_DO:
             if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
             *p_out = (HAL_GPIO_ReadPin(kDioMap[idx].p_port, kDioMap[idx].pin) == GPIO_PIN_SET) ? 1U : 0U;
@@ -1948,7 +2231,7 @@ static bool write_mapped_bit(const ProtModbusMapEntry_t *e, uint8_t val)
     uint16_t idx = e->targetIdx;
     switch (e->targetKind) {
         case PROT_MB_TARGET_DO:
-            if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
+            if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL || !modbus_dio_writable(idx)) { return false; }
             hal_do_write(idx, val ? 1U : 0U);
             return true;
         case PROT_MB_TARGET_VM_BOOL:
@@ -1978,7 +2261,7 @@ static bool read_mapped_reg(const ProtModbusMapEntry_t *e, int16_t *p_out)
             return true;
         case PROT_MB_TARGET_DI:
             if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
-            *p_out = (int16_t)hal_di_read(idx);
+            *p_out = (int16_t)dio_read_level(idx);
             return true;
         case PROT_MB_TARGET_DO:
             if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
@@ -2013,7 +2296,7 @@ static bool write_mapped_reg(const ProtModbusMapEntry_t *e, int16_t val)
             hal_ao_write(idx, (int32_t)val);
             return true;
         case PROT_MB_TARGET_DO:
-            if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL) { return false; }
+            if (idx >= PLC_DIO_MAX_INDEX || kDioMap[idx].p_port == NULL || !modbus_dio_writable(idx)) { return false; }
             hal_do_write(idx, (val != 0) ? 1U : 0U);
             return true;
         case PROT_MB_TARGET_VM_BOOL:
@@ -2035,9 +2318,9 @@ static bool write_mapped_reg(const ProtModbusMapEntry_t *e, int16_t val)
 
 static void poll_modbus_rtu_slave(void)
 {
-    static uint8_t  rxBuf[128];
+    static uint8_t  rxBuf[MB_RTU_MAX_ADU_BYTES];   /* FC16 of 64 registers is 137 bytes */
     static uint16_t rxLen = 0U;
-    static uint32_t lastRxTick = 0U;
+    static uint32_t lastRxCyc = 0U;
 
     uint16_t head = rs485_rx_head();
     while (g_plc_hal_rs485RxTail != head) {
@@ -2046,10 +2329,12 @@ static void poll_modbus_rtu_slave(void)
         if (rxLen < sizeof(rxBuf)) {
             rxBuf[rxLen++] = b;
         }
-        lastRxTick = HAL_GetTick();
+        lastRxCyc = DWT->CYCCNT;
     }
 
-    if (rxLen == 0U || (HAL_GetTick() - lastRxTick) < 4U) {
+    /* End of frame after one character plus t1.5 of silence, timed in microseconds: never inside
+     * a frame, and well before the next one (t3.5, 1.75 ms above 19200 Bd) given the 1 ms poll. */
+    if (rxLen == 0U || dwt_elapsed_us(lastRxCyc) < MbRtu_FrameEndUs(huart3.Init.BaudRate)) {
         return;
     }
 
@@ -2127,6 +2412,10 @@ static void poll_modbus_rtu_slave(void)
             break;
         }
         case 0x05U: {
+            if (val != 0xFF00U && val != 0x0000U) {
+                modbus_send_exception(slaveId, fc, 0x03U);
+                return;
+            }
             const ProtModbusMapEntry_t *e = find_modbus_map_entry((uint8_t)PROT_MB_TABLE_COIL, addr);
             if (e == NULL || !write_mapped_bit(e, (val == 0xFF00U) ? 1U : 0U)) {
                 modbus_send_exception(slaveId, fc, 0x02U);
@@ -2147,8 +2436,9 @@ static void poll_modbus_rtu_slave(void)
             break;
         }
         case 0x0FU: {
-            if (frameLen < 9U || val < 1U || val > 64U) {
-                modbus_send_exception(slaveId, fc, 0x02U);
+            uint8_t ex = MbRtu_CheckWriteMultiple(rxBuf, frameLen, 64U);
+            if (ex != 0U) {
+                modbus_send_exception(slaveId, fc, ex);
                 return;
             }
             for (uint16_t i = 0U; i < val; i++) {
@@ -2164,8 +2454,9 @@ static void poll_modbus_rtu_slave(void)
             break;
         }
         case 0x10U: {
-            if (frameLen < 9U || val < 1U || val > 64U) {
-                modbus_send_exception(slaveId, fc, 0x02U);
+            uint8_t ex = MbRtu_CheckWriteMultiple(rxBuf, frameLen, 64U);
+            if (ex != 0U) {
+                modbus_send_exception(slaveId, fc, ex);
                 return;
             }
             for (uint16_t i = 0U; i < val; i++) {
@@ -2195,32 +2486,30 @@ static void poll_modbus_rtu_slave(void)
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
+    /* Restarting RX here would reset the tail under a task that is advancing it (stale bytes
+     * replayed); the task that owns RS485 RX restarts it (rs485_rx_needs_restart). */
     if (huart->Instance == USART3) {
-        HAL_UART_AbortReceive(&huart3);
-        start_rs485_rx_dma();
+        g_plc_hal_rs485RxErr = true;
     }
 }
 
+/* Upload chunk write. A failure is reported (the chunk gets ERR_STORAGE and MaraFlow retries or
+ * shows the error) instead of silently switching to RAM-only; the EEPROM stays enabled. */
 static bool eeprom_storage_write(uint32_t offset, const uint8_t *p_data, uint16_t lenBytes)
 {
-    if (!g_plc_hal_eepromReady) {
-        return true;
-    }
     uint32_t addr = PLC_HAL_EEPROM_IMG_ADDR + offset;
     if ((addr + lenBytes) > PLC_HAL_EEPROM_RET_ADDR) {
         return false;
     }
 
     eeprom_lock();
-    if (BL24C256A_Write(&g_plc_hal_eeprom, (uint16_t)addr, p_data, lenBytes) != BL24C256A_OK) {
+    bool ok = eeprom_probe_locked();
+    if (ok && BL24C256A_Write(&g_plc_hal_eeprom, (uint16_t)addr, p_data, lenBytes) != BL24C256A_OK) {
         recover_i2c1();
-        if (BL24C256A_Write(&g_plc_hal_eeprom, (uint16_t)addr, p_data, lenBytes) != BL24C256A_OK) {
-            // Fallback to RAM-only execution if EEPROM fails, so uploads never brick live runs
-            g_plc_hal_eepromReady = false;
-        }
+        ok = (BL24C256A_Write(&g_plc_hal_eeprom, (uint16_t)addr, p_data, lenBytes) == BL24C256A_OK);
     }
     eeprom_unlock();
-    return true;
+    return ok;
 }
 
 static bool eeprom_storage_read(uint32_t offset, uint8_t *p_buf, uint16_t lenBytes)
@@ -2241,13 +2530,19 @@ static bool eeprom_storage_read(uint32_t offset, uint8_t *p_buf, uint16_t lenByt
 
 static void reset_shield_peripherals(void)
 {
+    /* TIM7 stop and the NULLing of the bit-bang drivers' port pointers are one step for the VM
+     * task: restarting TIM7 for a DS18B20 or CH455G transfer in between would let the TIM7 ISR
+     * write through a NULL port. Motion state goes with them (a new program starts at 0). */
+    int32_t lock = task_lock();
     HW_TIM7_DeInit();
+    DS18B20_ResetAll();
+    CH455G_ResetAll();
+    reset_motion_state();
+    task_unlock(lock);
     TMP75_ResetAll();
     BME280_ResetAll();
     SHT40_ResetAll();
     REST_ResetAll();
-    DS18B20_ResetAll();
-    CH455G_ResetAll();
     modbus_rtu_master_reset_all();
 }
 
@@ -2589,9 +2884,6 @@ static bool hal_modbus_map_set(const ProtModbusMapEntry_t *p_entries, uint8_t co
     if (count > 0U) {
         memcpy(g_plc_hal_modbusMap, p_entries, (size_t)count * sizeof(ProtModbusMapEntry_t));
     }
-    if (!g_plc_hal_eepromReady) {
-        return true;
-    }
     PlcEepromModbusMap_t rec;
     memset(&rec, 0, sizeof(rec));
     rec.magic = PLC_HAL_EEPROM_MBMAP_MAGIC;
@@ -2600,14 +2892,7 @@ static bool hal_modbus_map_set(const ProtModbusMapEntry_t *p_entries, uint8_t co
         memcpy(rec.entries, p_entries, (size_t)count * sizeof(ProtModbusMapEntry_t));
     }
     rec.crc32 = modbus_map_crc32(&rec);
-    eeprom_lock();
-    Bl24c256aStatus_t st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MBMAP_ADDR, &rec);
-    if (st != BL24C256A_OK) {
-        recover_i2c1();
-        st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MBMAP_ADDR, &rec);
-    }
-    eeprom_unlock();
-    return (st == BL24C256A_OK);
+    return eeprom_update_record(PLC_HAL_EEPROM_MBMAP_ADDR, &rec, sizeof(rec));
 }
 
 /* ------------------------------------------------------------------ MQTT publisher config */
@@ -2770,23 +3055,13 @@ static bool hal_mqtt_config_set(const ProtMqttConfig_t *p_cfg, bool keepPassword
     g_plc_hal_mqttCfg = cfg;
     MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);
 
-    bool ok = true;
-    if (g_plc_hal_eepromReady) {
-        PlcEepromMqttConfig_t rec;
-        memset(&rec, 0, sizeof(rec));
-        rec.magic  = PLC_HAL_EEPROM_MQTT_CFG_MAGIC;
-        rec.config = cfg;
-        rec.crc32  = crc32_bytes(&rec.config, sizeof(rec.config));
-        eeprom_lock();
-        Bl24c256aStatus_t st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_CFG_ADDR, &rec);
-        if (st != BL24C256A_OK) {
-            recover_i2c1();
-            st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_CFG_ADDR, &rec);
-        }
-        eeprom_unlock();
-        memset(&rec, 0, sizeof(rec));
-        ok = (st == BL24C256A_OK);
-    }
+    PlcEepromMqttConfig_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic  = PLC_HAL_EEPROM_MQTT_CFG_MAGIC;
+    rec.config = cfg;
+    rec.crc32  = crc32_bytes(&rec.config, sizeof(rec.config));
+    bool ok = eeprom_update_record(PLC_HAL_EEPROM_MQTT_CFG_ADDR, &rec, sizeof(rec));
+    memset(&rec, 0, sizeof(rec));
     memset(&cfg, 0, sizeof(cfg));
     return ok;
 }
@@ -2847,18 +3122,7 @@ static bool hal_mqtt_map_set_page(uint8_t total, uint8_t offset, const ProtMqttM
     memset(&p_rec->entries[total], 0, (size_t)(PROT_MAX_MQTT_MAP_ENTRIES - total) * sizeof(ProtMqttMapEntry_t));
     p_rec->crc32 = crc32_bytes(&p_rec->count, sizeof(*p_rec) - offsetof(PlcEepromMqttMap_t, count));
     MQTT_Pub_SetMap(p_rec->entries, total);
-
-    if (!g_plc_hal_eepromReady) {
-        return true;
-    }
-    eeprom_lock();
-    Bl24c256aStatus_t st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec);
-    if (st != BL24C256A_OK) {
-        recover_i2c1();
-        st = BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec);
-    }
-    eeprom_unlock();
-    return (st == BL24C256A_OK);
+    return eeprom_update_record(PLC_HAL_EEPROM_MQTT_MAP_ADDR, p_rec, sizeof(*p_rec));
 }
 
 static uint32_t unit_config_crc32(const PlcEepromUnitConfig_t *p_rec)
@@ -2955,6 +3219,9 @@ void PLC_HAL_LoadUnitConfig(void)
             if (g_plc_hal_unitConfig.rs485BaudIndex > 7U) {
                 g_plc_hal_unitConfig.rs485BaudIndex = 4U;
             }
+            if (g_plc_hal_unitConfig.stationId < 1U || g_plc_hal_unitConfig.stationId > 247U) {
+                g_plc_hal_unitConfig.stationId = 1U;   /* 0 is the Modbus broadcast address */
+            }
             memcpy(g_plc_hal_password, rec.password, sizeof(g_plc_hal_password));
             g_plc_hal_password[PROT_MAX_PASSWORD_BYTES] = '\0';
         }
@@ -2979,10 +3246,10 @@ static void sync_prot_unit_config(ProtInstance_t *p_prot)
     p_prot->authRequired = (p_prot->password[0] != '\0');
 }
 
-static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_password)
+static bool hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_password)
 {
     if (p_cfg == NULL) {
-        return;
+        return false;
     }
     uint8_t preservedCommMode = g_plc_hal_unitConfig.commMode;
     g_plc_hal_unitConfig = *p_cfg;
@@ -3014,26 +3281,19 @@ static void hal_unit_config_saved(const ProtUnitConfig_t *p_cfg, const char *p_p
                           hal_rtc_set_unix_sec);
     MQTT_Pub_Configure(&g_plc_hal_mqttCfg, g_plc_hal_unitConfig.unitName);   /* unit name is in topics */
 
-    if (g_plc_hal_eepromReady) {
-        PlcEepromUnitConfig_t rec;
-        memset(&rec, 0, sizeof(rec));
-        rec.magic  = PLC_HAL_EEPROM_CFG_MAGIC;
-        rec.config = g_plc_hal_unitConfig;
-        memcpy(rec.password, g_plc_hal_password, sizeof(rec.password));
-        rec.crc32  = unit_config_crc32(&rec);
-
-        eeprom_lock();
-        if (BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_CFG_ADDR, &rec) != BL24C256A_OK) {
-            recover_i2c1();
-            BL24C256A_UPDATE_STRUCT(&g_plc_hal_eeprom, PLC_HAL_EEPROM_CFG_ADDR, &rec);
-        }
-        eeprom_unlock();
-    }
+    PlcEepromUnitConfig_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.magic  = PLC_HAL_EEPROM_CFG_MAGIC;
+    rec.config = g_plc_hal_unitConfig;
+    memcpy(rec.password, g_plc_hal_password, sizeof(rec.password));
+    rec.crc32  = unit_config_crc32(&rec);
+    bool saved = eeprom_update_record(PLC_HAL_EEPROM_CFG_ADDR, &rec, sizeof(rec));
 
     if (PLC_HAL_IsEthMode()) {
         g_plc_hal_netCfgPending     = true;
         g_plc_hal_netCfgApplyTickMs = HAL_GetTick() + 150U;
     }
+    return saved;
 }
 
 static bool hal_get_sys_info(uint8_t *p_ethUp, uint8_t *p_stationId, uint32_t *p_uptimeMs)
@@ -3052,8 +3312,7 @@ static bool hal_set_station_id(uint8_t stationId)
     g_plc_hal_unitConfig.stationId      = stationId;
     g_plc_hal_prot.unitConfig.stationId = stationId;
     g_plc_hal_rs485Prot.unitConfig.stationId = stationId;
-    hal_unit_config_saved(&g_plc_hal_unitConfig, g_plc_hal_password);
-    return true;
+    return hal_unit_config_saved(&g_plc_hal_unitConfig, g_plc_hal_password);
 }
 
 static void force_safe_outputs(void);
@@ -3069,18 +3328,20 @@ static bool hal_system_cmd(uint8_t cmd, int32_t arg)
             }
             return true;
         case 5U: // FLUSH_RETENTIVE
-            for (uint16_t i = 0U; i < PLC_HAL_RET_SLOTS; i++) {
-                if (g_plc_hal_retDirty[i]) {
-                    g_plc_hal_retLastFlushMs[i] = 0U;
+            for (uint16_t p = 0U; p < PLC_HAL_RET_PAGES; p++) {
+                if (ret_page_dirty(p)) {
+                    g_plc_hal_retLastFlushMs[p] = 0U;
                 }
             }
             return true;
         case 6U: // REBOOT
             force_safe_outputs();
+            retentive_flush_all();
             NVIC_SystemReset();
             return true;
         case 7U: // ENTER_DFU
             force_safe_outputs();
+            retentive_flush_all();
             enter_rom_dfu();
             return true;
         default:
@@ -3138,10 +3399,19 @@ void PLC_HAL_FlashGuard(bool active)
     }
     g_plc_hal_flashBusy = true;
     osDelay(10U);   /* let a VM scan in progress finish */
+    /* A pause, not a STOP: positions and counts survive (stop_all_motion_axes keeps them), and a
+     * move cut short resumes from where it stopped on the next scan after the flash write. */
+    uint8_t busy[VM_MAX_STEPPER_AXES];
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        busy[i] = g_plc_hal_steppers[i].busy;
+    }
     if (g_plc_hal_unitConfig.safeOutputsOnStop != 0U) {
         force_safe_outputs();
     } else {
         stop_all_motion_axes();
+    }
+    for (uint8_t i = 0U; i < VM_MAX_STEPPER_AXES; i++) {
+        g_plc_hal_steppers[i].busy = busy[i];   /* TIM5 stays off until hal_stepper_update runs */
     }
 }
 
@@ -3322,7 +3592,8 @@ void PLC_HAL_PollProtocol(void)
     }
 
     if (huart3.hdmarx != NULL) {
-        if (huart3.RxState != HAL_UART_STATE_BUSY_RX) {
+        /* In Modbus master mode commIo owns RS485 RX (modbus_rtu_master_step). */
+        if (g_plc_hal_unitConfig.rs485Mode != (uint8_t)PROT_RS485_MODE_MODBUS_MASTER && rs485_rx_needs_restart()) {
             start_rs485_rx_dma();
         } else if (g_plc_hal_unitConfig.rs485Mode == (uint8_t)PROT_RS485_MODE_MARAPROT) {
             uint16_t rxHead = rs485_rx_head();

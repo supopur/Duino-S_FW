@@ -314,7 +314,7 @@ static void test_watch_owed_slots(void)
 }
 
 /* Emulates plc_hal: a password change logs out every instance. */
-static void cfg_saved(const ProtUnitConfig_t *p_cfg, const char *p_pw)
+static bool cfg_saved(const ProtUnitConfig_t *p_cfg, const char *p_pw)
 {
     (void)p_cfg;
     ProtInstance_t *all[2] = { &g_a, &g_b };
@@ -323,6 +323,7 @@ static void cfg_saved(const ProtUnitConfig_t *p_cfg, const char *p_pw)
         all[i]->authRequired = (p_pw[0] != '\0');
         PROT_Logout(all[i]);
     }
+    return true;
 }
 
 static void test_password_change_keeps_caller(void)

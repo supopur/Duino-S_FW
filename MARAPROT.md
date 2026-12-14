@@ -164,7 +164,7 @@ Write sequential bytecode chunk (idempotent retry supported if `offset < uploadN
   - `[4..4+N-1]` `uint8_t[N]` chunk bytes
 - **Response (`4` bytes):**
   - `[0..3]` `uint32_t nextOffset`
-- `PROT_STATUS_ERR_STATE` with no upload in progress or a payload under `5` bytes; `PROT_STATUS_ERR_PARAM` if `offset > nextOffset` or the chunk runs past `totalBytes`; `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed.
+- `PROT_STATUS_ERR_STATE` with no upload in progress or a payload under `5` bytes; `PROT_STATUS_ERR_PARAM` if `offset > nextOffset` or the chunk runs past `totalBytes`; `PROT_STATUS_ERR_STORAGE` if the EEPROM write failed (`nextOffset` does not advance, so the chunk can be resent).
 
 ### `0x22`: `PROT_OP_VM_UPLOAD_COMMIT`
 Verify full image CRC-32, validate `MFLW` header/image, and optionally start VM.
